@@ -8,7 +8,7 @@
       그 주소로는 못 읽는다. 그래서 계정별 전용 크롬(chrome/<라벨>, relogin.py 가 쓰는 것)에 남은 claude.ai 로그인으로
       claude.ai/api/organizations/<조직>/usage?at_wall=1 을 읽는다. 창 없는(headless) 크롬은 claude.ai 보안 확인
       ("잠시만 기다리십시오")에 막혀서, 화면 밖 위치에 최소화한 창으로 띄운다.
-실행 시점: AI 오피스가 AI 한도 탭을 볼 때 이 파일이 3시간 넘게 묵었으면 배경에서 한 번 부른다(src/aiquota.js).
+실행 시점: AI 오피스가 AI 한도 탭을 볼 때 이 파일이 1시간 넘게 묵었으면 배경에서 한 번 부른다(src/gptquota.js, 12분 넘으면 끔).
       손으로: python reset_credits.py [라벨 ...]
 입력: accounts.json 라벨, chrome/<라벨> 프로필
 출력: reset_credits.json {at, accounts:{라벨:{ok, at, why, weekly, grants:[...], juniper:{...}}}}
@@ -26,7 +26,10 @@
       확인해 다르면 멈춘다. 이 확인을 빼지 말 것.
 쓰기 막기(2026-11-21 사장님 "이런 오류 절대 안나게"): claim_blocker 가 쓰기 직전에 본다. 그 한도를 90% 안 썼거나
       12시간 안에 저절로 풀리거나, 사용량·풀리는 시각을 못 읽으면 쓰지 않는다. 앱에서 넘기는 길은 일부러 만들지 않았다.
-마지막 점검: 2026-11-21
+남은 창 닫기(2026-11-22): 원격 조작 번호 없이 떠 있는 그 계정 전용 크롬(토큰 발급·다시 로그인 뒤 남은 창)이 프로필을 쥐면
+      새 크롬이 바로 꺼져 그 계정을 영영 못 읽는다. _free_profile 이 그 프로필 lockfile 을 쥔 프로세스만 찾아(명령줄 조회 없음)
+      30분 넘게 떠 있었으면 닫는다. 갓 뜬 창은 다시 로그인 중일 수 있어 닫지 않는다.
+마지막 점검: 2026-11-22
 """
 
 from __future__ import annotations
@@ -80,6 +83,89 @@ def _running_port(prof: Path) -> int | None:
     except Exception:
         return None
     return p if _alive(p) else None
+
+
+def _lock_holders(prof: Path) -> list[int]:
+    """그 프로필 폴더의 lockfile 을 쥐고 있는 프로세스 번호(Windows 재시작 관리자 RmGetList).
+    명령줄을 조회하지 않고 "이 파일을 잡은 프로세스" 만 묻는다(CLAUDE.md 9.1). 다른 크롬은 안 걸린다."""
+    lock = prof / "lockfile"
+    if os.name != "nt" or not lock.exists():
+        return []
+    import ctypes
+    from ctypes import wintypes
+
+    class _UPI(ctypes.Structure):
+        _fields_ = [("dwProcessId", wintypes.DWORD), ("ProcessStartTime", wintypes.FILETIME)]
+
+    class _RPI(ctypes.Structure):
+        _fields_ = [("Process", _UPI), ("strAppName", wintypes.WCHAR * 256), ("strServiceShortName", wintypes.WCHAR * 64),
+                    ("ApplicationType", wintypes.DWORD), ("AppStatus", wintypes.ULONG), ("TSSessionId", wintypes.DWORD), ("bRestartable", wintypes.BOOL)]
+
+    rm = ctypes.WinDLL("rstrtmgr")
+    sess, key = wintypes.DWORD(), ctypes.create_unicode_buffer(64)
+    if rm.RmStartSession(ctypes.byref(sess), 0, key):
+        return []
+    try:
+        files = (wintypes.LPCWSTR * 1)(str(lock))
+        if rm.RmRegisterResources(sess, 1, files, 0, None, 0, None):
+            return []
+        need, n, reason = wintypes.UINT(0), wintypes.UINT(0), wintypes.DWORD()
+        rm.RmGetList(sess, ctypes.byref(need), ctypes.byref(n), None, ctypes.byref(reason))
+        if not need.value:
+            return []
+        arr = (_RPI * need.value)()
+        n = wintypes.UINT(need.value)
+        if rm.RmGetList(sess, ctypes.byref(need), ctypes.byref(n), arr, ctypes.byref(reason)):
+            return []
+        return [arr[i].Process.dwProcessId for i in range(n.value)]
+    finally:
+        rm.RmEndSession(sess)
+
+
+def _proc_age_sec(pid: int) -> float | None:
+    """프로세스가 뜬 지 몇 초 됐는지(시작 시각만 묻는다)."""
+    import ctypes
+    from ctypes import wintypes
+    k = ctypes.WinDLL("kernel32")
+    h = k.OpenProcess(0x1000, False, pid)   # PROCESS_QUERY_LIMITED_INFORMATION
+    if not h:
+        return None
+    try:
+        c, e, kt, ut = wintypes.FILETIME(), wintypes.FILETIME(), wintypes.FILETIME(), wintypes.FILETIME()
+        if not k.GetProcessTimes(h, ctypes.byref(c), ctypes.byref(e), ctypes.byref(kt), ctypes.byref(ut)):
+            return None
+        start = ((c.dwHighDateTime << 32) | c.dwLowDateTime) / 1e7 - 11644473600
+        return time.time() - start
+    finally:
+        k.CloseHandle(h)
+
+
+HOLDER_MIN_AGE = 30 * 60   # 이보다 갓 뜬 창은 다시 로그인·토큰 발급 중일 수 있어 닫지 않는다
+
+
+def _free_profile(prof: Path) -> str:
+    """원격 조작 번호 없이 떠 있는 그 계정 전용 크롬(토큰 발급·다시 로그인 뒤 남은 창)을 닫는다.
+    2026-11-22: 11/21 19:43 에 뜬 A 창이 남아 A 를 32시간 넘게 못 읽었다(새로 띄운 크롬이 그 창에 넘기고 바로 꺼짐).
+    돌려주는 값: "" 이면 비었음, 아니면 화면에 띄울 이유."""
+    pids = _lock_holders(prof)
+    if not pids:
+        return ""
+    ages = [_proc_age_sec(p) for p in pids]
+    if any(a is None or a < HOLDER_MIN_AGE for a in ages):
+        return "이 계정 전용 크롬 창이 방금 열려 있어(다시 로그인 중일 수 있음) 다음에 다시 확인합니다"
+    for p in pids:   # 먼저 창 닫기 요청, 안 꺼지면 강제로
+        subprocess.run(["taskkill", "/PID", str(p), "/T"], capture_output=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    for _ in range(20):
+        if not _lock_holders(prof):
+            return ""
+        time.sleep(0.5)
+    for p in pids:
+        subprocess.run(["taskkill", "/PID", str(p), "/T", "/F"], capture_output=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    for _ in range(20):
+        if not _lock_holders(prof):
+            return ""
+        time.sleep(0.5)
+    return "이 계정 전용 크롬 창이 닫히지 않아 확인하지 못했습니다"
 
 
 def _expected_email(label: str) -> str:
@@ -197,6 +283,9 @@ def _read_one(pg, label: str) -> dict:
     }
     for g in grants:   # 화면이 "쓰기"를 회색으로 두고 이유를 미리 띄우게(2026-11-21). 쓰기 직전에 claim_blocker 를 다시 돌린다
         g["block"] = claim_blocker(out, g["id"])
+        # "저절로 풀림" 막힘은 그 시각이 지나면 의미가 없다. 화면이 시각을 보고 잠금을 풀게 시각을 따로 적는다(2026-11-22 A: 11/21 20:59 막힘이 하루 넘게 남음)
+        lim = (out.get("limits") or {}).get("fable" if "fable" in str(g.get("label") or "").lower() else "weekly") or {}
+        g["blockUntil"] = (lim.get("resetsAt") or "") if g["block"].endswith("저절로 풀림") else ""
     return out
 
 
@@ -277,6 +366,9 @@ def with_page(label: str, fn):
     if port is None:
         if not (prof / "Default").is_dir():
             return {"ok": False, "why": "이 계정 전용 크롬 프로필이 없습니다"}
+        busy = _free_profile(prof)   # 원격 조작 번호 없이 남은 창이 프로필을 쥐고 있으면 새 크롬이 바로 꺼진다
+        if busy:
+            return {"ok": False, "why": busy}
         port = _free_port()
         if port is None:
             return {"ok": False, "why": "수집용 크롬 번호가 다 차 있습니다"}
