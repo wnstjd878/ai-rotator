@@ -286,6 +286,7 @@ def _read_one(pg, label: str) -> dict:
         # "저절로 풀림" 막힘은 그 시각이 지나면 의미가 없다. 화면이 시각을 보고 잠금을 풀게 시각을 따로 적는다(2026-11-22 A: 11/21 20:59 막힘이 하루 넘게 남음)
         lim = (out.get("limits") or {}).get("fable" if "fable" in str(g.get("label") or "").lower() else "weekly") or {}
         g["blockUntil"] = (lim.get("resetsAt") or "") if g["block"].endswith("저절로 풀림") else ""
+        g["blockKind"] = "used" if "남았을 때부터" in g["block"] else ("soon" if g["blockUntil"] else ("other" if g["block"] else ""))   # 화면이 문구가 아니라 이 값으로 가른다
     return out
 
 
@@ -353,7 +354,7 @@ def claim_blocker(pre: dict, grant_id: str, now: float | None = None) -> str:
     if hours < MIN_HOURS_LEFT:
         return f"{name}가 {when}에 저절로 풀림"
     if pct < MIN_USED_PCT:
-        return f"{name} {pct:.0f}% 사용 · {MIN_USED_PCT}%부터 씀"
+        return f"{name} {100 - pct:.0f}% 남음 · {100 - MIN_USED_PCT}% 남았을 때부터 씀"   # 카드 막대와 같은 기준(남은 양)으로(2026-11-23 사장님 "90% 미만부터 씀 이어야되는거아님?")
     return ""
 
 
