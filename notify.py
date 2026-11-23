@@ -23,12 +23,23 @@ OUTBOX_MAC = Path.home() / ".claude" / "ops" / "aioffice_outbox.py"
 OUTBOX_LOCAL = Path.home() / ".config" / "ai-rotator" / "office-outbox.jsonl"
 
 
+import re as _re
+_LOUD = _re.compile(r"전환됨|전부\s*한도|모든\s*계정|모두\s*한도|다시 열렸|실패|로 답하고")
+
+
 def _to_office(message: str) -> bool:
     """AI 오피스로 넘겼으면 True. 앱이 꺼져 있어도 쌓아 둔다(켜지면 보인다)."""
     try:
         import json, time
         row = json.dumps({"t": time.strftime("%Y-%m-%dT%H:%M:%S"), "who": "계정 순환", "text": message}, ensure_ascii=False) + "\n"
         if INBOX.parent.is_dir():   # AI 오피스가 깔린 이 PC
+            # 남은 한도만 알리는 글("주간 N% 남음")은 화면 알림을 울리지 않고 작업일지에만 남긴다(2026-11-23 사장님 승인).
+            # 계정이 바뀌었거나 전부 막힌 글은 알림함으로 간다. 맥과 서버에서 온 글은 본컴 aioffice_alerts.py 가 같은 기준으로 가른다
+            if "% 남음" in message and not _LOUD.search(message):
+                first = next((ln.strip() for ln in message.splitlines() if ln.strip()), "")[:200]
+                with open(INBOX.parent / "worklog.jsonl", "a", encoding="utf-8") as f:
+                    f.write(json.dumps({"t": time.strftime("%Y-%m-%dT%H:%M:%S"), "who": "계정 순환", "what": first, "body": message, "level": "info", "src": "bot"}, ensure_ascii=False) + "\n")
+                return True
             with open(INBOX, "a", encoding="utf-8") as f:
                 f.write(row)
             return True
