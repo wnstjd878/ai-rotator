@@ -212,8 +212,10 @@ def _kill_tree(proc) -> None:
 def _grant(g: dict) -> dict:
     lab = str(g.get("label") or "")
     clears = list(g.get("clears") or [])
+    # 주간 전체를 돌려주는지는 clears 가 아니라 gives_back_weekly 가 정한다(2026-11-25 D 실측: Fable 권 clears 에는 Fable 칸만 있지만 쓰니 주간 전체도 8%로 돌아옴)
+    back = bool(g.get("gives_back_weekly"))
     if "fable" in lab.lower():
-        kind = "Fable 한도 초기화"
+        kind = "주간 전체 + Fable 초기화" if back else "Fable 한도 초기화"
     elif "seven_day" in clears:
         kind = "주간 한도 초기화"
     else:
@@ -223,7 +225,7 @@ def _grant(g: dict) -> dict:
         "left": int(g.get("resets_left") or 0), "total": int(g.get("resets_total") or 0),
         "endsAt": g.get("ends_at") or "", "startsAt": g.get("starts_at") or "",
         "usableNow": bool(g.get("usable_now")), "paused": bool(g.get("paused")),
-        "why": g.get("unavailable_reason") or "", "clears": clears,
+        "why": g.get("unavailable_reason") or "", "clears": clears, "givesBackWeekly": back,
     }
 
 
@@ -284,7 +286,7 @@ def _read_one(pg, label: str) -> dict:
     for g in grants:   # 화면이 "쓰기"를 회색으로 두고 이유를 미리 띄우게(2026-11-21). 쓰기 직전에 claim_blocker 를 다시 돌린다
         g["block"] = claim_blocker(out, g["id"])
         # "저절로 풀림" 막힘은 그 시각이 지나면 의미가 없다. 화면이 시각을 보고 잠금을 풀게 시각을 따로 적는다(2026-11-22 A: 11/21 20:59 막힘이 하루 넘게 남음)
-        lim = (out.get("limits") or {}).get("fable" if "fable" in str(g.get("label") or "").lower() else "weekly") or {}
+        lim = (out.get("limits") or {}).get("weekly" if g["block"].startswith("주간") else "fable" if "fable" in str(g.get("label") or "").lower() else "weekly") or {}
         g["blockUntil"] = (lim.get("resetsAt") or "") if g["block"].endswith("저절로 풀림") else ""
         g["blockKind"] = "used" if "남았을 때부터" in g["block"] else ("soon" if g["blockUntil"] else ("other" if g["block"] else ""))   # 화면이 문구가 아니라 이 값으로 가른다
     return out
@@ -340,8 +342,20 @@ def claim_blocker(pre: dict, grant_id: str, now: float | None = None) -> str:
     if not g.get("usableNow"):
         return "기한이 먼저 끝나는 초기화권부터" if pre.get("nextGrantId") and pre.get("nextGrantId") != grant_id else "claude.ai 가 아직 못 쓴다고 함"
     fable = "fable" in str(g.get("label") or "").lower()
-    lim = (pre.get("limits") or {}).get("fable" if fable else "weekly")
-    name = "Fable 한도" if fable else "주간 한도"
+    lims = pre.get("limits") or {}
+    checks = [("fable", "Fable 한도")] if fable else [("weekly", "주간 한도")]
+    if fable and g.get("givesBackWeekly"):   # 주간 전체도 돌려주는 Fable 권: 둘 중 하나라도 거의 찼으면 쓴다(2026-11-25 사장님 "그렇게해")
+        checks.append(("weekly", "주간 한도"))
+    reasons = [_limit_reason(lims.get(k), name, now) for k, name in checks]
+    if any(r == "" for r in reasons):
+        return ""
+    known = [r for r in reasons if not r.endswith("확인 안 됨")]
+    return known[0] if known else reasons[0]
+
+
+def _limit_reason(lim, name: str, now: float | None) -> str:
+    """한도 하나를 보고 초기화권을 쓰면 안 되는 이유. 써도 되면 빈 문자열."""
+    from datetime import datetime
     if not lim or lim.get("pct") is None or not lim.get("resetsAt"):
         return name + " 사용량 확인 안 됨"
     pct = float(lim["pct"])
