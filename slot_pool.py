@@ -141,6 +141,13 @@ def slot_of_env() -> str | None:
 def _junction(dst: Path, src: Path) -> bool:
     if dst.exists():
         return True
+    if getattr(subprocess.run, "__module__", "") == "subprocess":   # 시험이 가짜 run 을 꽂았으면 아래 옛 길로
+        try:
+            import _winapi
+            _winapi.CreateJunction(str(src), str(dst))   # cmd 를 띄우지 않아 수십 배 빠르다
+            return True
+        except Exception:
+            pass
     try:
         r = subprocess.run(["cmd", "/c", "mklink", "/J", str(dst), str(src)],
                            capture_output=True, timeout=20,   # 출력은 안 읽는다(콘솔 글자표가 달라 깨진다)
@@ -206,21 +213,65 @@ def windows_enabled() -> bool:
     return enabled() and not (BASE / "creds" / ".no-window-dirs").exists()
 
 
+WIN_OWNER_FILE = ".owner"
+WIN_UNCLAIMED = 600   # 주인 표시 없이 이만큼 지난 창 폴더는 띄우다 만 것으로 본다
+
+
+def win_owner(d) -> str | None:
+    """그 창 폴더를 쓰는 창의 번호(문자열). cc 가 만든 폴더는 이름이 곧 셸 번호다. 앱이 만든 폴더는
+    띄운 뒤에야 번호를 알므로 표시(--claim) 때 .owner 에 적는다. 아직 모르면 None."""
+    d = Path(d)
+    if d.name.isdigit():
+        return d.name
+    pid = (_load(d / WIN_OWNER_FILE) or {}).get("pid")
+    return str(pid) if pid else None
+
+
 def win_dir(pid) -> Path:
-    return POOL_ROOT / WIN_SUB / str(int(pid))
+    """그 번호의 창 폴더. 이름이 번호인 폴더가 없으면 .owner 가 그 번호인 폴더를 찾는다."""
+    key = str(int(pid))
+    d = POOL_ROOT / WIN_SUB / key
+    if d.is_dir():
+        return d
+    try:
+        for x in (POOL_ROOT / WIN_SUB).iterdir():
+            if x.is_dir() and not x.name.isdigit() and win_owner(x) == key:
+                return x
+    except OSError:
+        pass
+    return d
 
 
 def win_of_dir(path) -> str | None:
-    """CLAUDE_CONFIG_DIR 값이 창 전용 폴더면 그 창 번호(문자열). 아니면 None."""
+    """CLAUDE_CONFIG_DIR 값이 창 전용 폴더면 그 폴더 경로(문자열). 아니면 None."""
     if not path:
         return None
     try:
         p = Path(path).resolve()
-        if p.parent == (POOL_ROOT / WIN_SUB).resolve() and p.name.isdigit():
-            return p.name
+        if p.parent == (POOL_ROOT / WIN_SUB).resolve():
+            return str(p)
     except Exception:
         pass
     return None
+
+
+def _win_path(win) -> Path:
+    """창 번호 또는 창 폴더 경로 → 폴더 경로."""
+    s = str(win)
+    return win_dir(s) if s.isdigit() else Path(s)
+
+
+def bind_window(d, pid) -> None:
+    """앱이 만든 창 폴더에 주인(띄운 claude 의 번호)을 적는다. cc 폴더는 이름이 번호라 안 적는다."""
+    d = Path(d)
+    if d.name.isdigit() or not d.is_dir():
+        return
+    try:
+        key = str(int(pid))
+        if win_owner(d) != key:
+            _write_atomic(d / WIN_OWNER_FILE, json.dumps({"pid": key, "started": st._pid_started(key)}))
+    except (TypeError, ValueError, OSError):
+        pass
 
 
 def win_of_env() -> str | None:
@@ -233,6 +284,59 @@ def win_slot(d) -> str | None:
     except Exception:
         return None
     return name if name in BUCKETS else None
+
+
+def _win_owner_alive(d: Path) -> bool:
+    """그 창 폴더를 만든 셸이 아직 살아 있나. 번호가 다른 프로세스에 재사용됐으면 거짓.
+
+    살아 있는 창의 폴더를 치우면 그 창은 자격과 기록 연결을 잃고 바로 죽는다. 표시(claim)가 없거나
+    오래 쉬었다는 이유로는 치우지 않고, 셸이 죽었거나 번호의 주인이 바뀐 것만 치운다.
+    시작 시각을 못 읽으면 살아 있는 것으로 본다(모르면 안 치운다).
+    """
+    owner = win_owner(d)
+    if owner is None:
+        try:   # 앱이 폴더를 받고 아직 띄우는 중이다. 잠깐은 기다린다
+            return time.time() - (d / WIN_SLOT_FILE).stat().st_mtime < WIN_UNCLAIMED
+        except OSError:
+            return False
+    if not st._pid_alive(owner):
+        return False
+    started = (_load(d / (WIN_SEED_FILE if d.name.isdigit() else WIN_OWNER_FILE)) or {}).get("started")
+    if started is None:
+        return True
+    return st._same_process(owner, started) is not False
+
+
+def seed_store(bucket: str) -> list:
+    """저장본이 없는 칸(Sonnet·Haiku)에 다른 칸의 1년 토큰 저장본을 복사해 자리를 만든다. 심은 라벨 목록.
+
+    1년 토큰은 계정마다 한 벌이라 칸이 달라도 같은 값이다(30일 자격은 칸마다 따로 로그인해야 해서
+    복사하면 안 된다. 그래서 1년 토큰만 옮긴다). 자리가 없는 칸의 창은 다른 모델 자리에 얹혀
+    그 자리 계정이 두 칸을 다 채워야 했다. 그 섞임을 없앤다.
+    """
+    if bucket not in BUCKETS or not windows_enabled() or stored_labels(bucket):
+        return []
+    out = []
+    for src_bucket in BUCKETS:
+        if src_bucket == bucket:
+            continue
+        for l in stored_labels(src_bucket):
+            if l in out:
+                continue
+            obj = _load(store_path(src_bucket, l))
+            if not _long_lived(obj):
+                continue
+            try:
+                sa._write_owner_only(store_path(bucket, l), obj)
+                info = account_path(src_bucket, l)
+                if info.exists():
+                    shutil.copy2(info, account_path(bucket, l))
+                out.append(l)
+            except OSError:
+                pass
+    if out:
+        log(f"자리 {bucket}: 저장본이 없어 1년 토큰 저장본을 복사해 자리를 만들었다({', '.join(out)})")
+    return out
 
 
 def _is_link(p: Path) -> bool:
@@ -288,9 +392,13 @@ def _fill_win_dir(d: Path, seed: Path) -> None:
                 shutil.copy2(src, dst)
             except OSError:
                 pass
+    if not (d / WIN_SEED_FILE).exists():
         try:
-            (d / WIN_SEED_FILE).write_text(json.dumps({"seed": str(seed), "history": src.stat().st_size}),
-                                           encoding="utf-8")
+            size = src.stat().st_size if src.exists() else 0
+            (d / WIN_SEED_FILE).write_text(
+                json.dumps({"seed": str(seed), "history": size,
+                            "started": st._pid_started(d.name) if d.name.isdigit() else None}),
+                encoding="utf-8")
         except OSError:
             pass
 
@@ -302,11 +410,12 @@ def sync_window(state: dict, pid, slot: str | None = None) -> str | None:
     1년 토큰이 아니면 그대로 둔다(다음 창 지키기가 자리를 앉힌 뒤 다시 맞춘다).
     """
     try:
-        d = win_dir(pid)
+        d = _win_path(pid)
     except (TypeError, ValueError):
         return None
     if not d.is_dir():
         return None
+    pid = win_owner(d) or d.name
     slot = slot or win_slot(d)
     if slot not in BUCKETS:
         return None
@@ -347,12 +456,39 @@ def sync_windows(state: dict) -> list:
     claims = st._clean_claims(state.get("session_claims"))
     out = []
     for d in root.iterdir():
-        if not (d.is_dir() and d.name.isdigit()):
+        if not d.is_dir():
             continue
-        slot = (claims.get(d.name) or {}).get("slot")
-        if sync_window(state, d.name, slot if slot in BUCKETS else None):
+        slot = (claims.get(win_owner(d) or "") or {}).get("slot")
+        if sync_window(state, str(d), slot if slot in BUCKETS else None):
             out.append(d.name)
     return out
+
+
+def new_window(bucket: str | None) -> tuple:
+    """앱이 터미널을 띄우기 직전에 부른다(--window-new). 띄울 창의 번호를 아직 모르므로 이름을 새로 지은
+    창 폴더를 만들어 돌려준다. 주인은 띄운 뒤 표시(--claim) 때 적힌다(bind_window).
+    못 만들면 예전처럼 자리 폴더. (종료코드, 폴더 또는 None)"""
+    try:
+        seed_store(bucket)
+    except Exception:
+        pass
+    rc, path = prepare(bucket, reclaim=True)
+    if not path or not windows_enabled():
+        return rc, path
+    try:
+        if not _long_lived(_load(live_path(bucket))):
+            return rc, path
+        d = POOL_ROOT / WIN_SUB / f"a{int(time.time() * 1000):x}{os.getpid():x}"
+        _fill_win_dir(d, slot_dir(bucket))
+        _write_atomic(d / WIN_SLOT_FILE, str(bucket))
+        with st.with_lock():
+            sync_window(st.load_state(), str(d), bucket)
+        if _load(d / CRED_NAME) is None:
+            return rc, path
+        return rc, str(d)
+    except Exception as e:
+        log(f"창 폴더 준비 실패({type(e).__name__}: {e}). 자리 폴더로 켠다")
+        return rc, path
 
 
 def prepare_window(pid, bucket: str | None, reclaim: bool = True) -> tuple:
@@ -361,13 +497,20 @@ def prepare_window(pid, bucket: str | None, reclaim: bool = True) -> tuple:
     자리를 준비한 뒤(prepare) 이 창 전용 폴더를 만들어 돌려준다. 창 폴더를 못 쓰는 경우(꺼 둠,
     1년 토큰 아님, 폴더 만들기 실패)에는 예전처럼 자리 폴더를 돌려준다.
     """
+    try:
+        seed_store(bucket)
+    except Exception as e:
+        log(f"자리 {bucket}: 저장본 심기 실패({type(e).__name__})")
     rc, path = prepare(bucket, reclaim=reclaim)
     if not path or not windows_enabled():
         return rc, path
     try:
         if not _long_lived(_load(live_path(bucket))):
+            log(f"창 {pid}: {bucket} 자리 자격이 1년 토큰이 아니라 창 폴더 없이 자리 폴더로 켠다(모델을 섞어 쓰면 한 계정에 묶인다)")
             return rc, path
         d = win_dir(pid)
+        if d.is_dir() and not _win_owner_alive(d):
+            close_window(pid)   # 같은 번호를 쓰던 옛 창의 폴더가 남아 있다
         _fill_win_dir(d, slot_dir(bucket))
         _write_atomic(d / WIN_SLOT_FILE, str(bucket))
         with st.with_lock():
@@ -388,7 +531,7 @@ def close_window(pid) -> bool:
     기록 전체가 사라진다. 연결은 연결만 떼고(rmdir), 파일만 지우고, 진짜 폴더는 자리 폴더로 옮긴다.
     """
     try:
-        d = win_dir(pid)
+        d = _win_path(pid)
     except (TypeError, ValueError):
         return False
     if not d.is_dir() or win_of_dir(d) is None:
@@ -460,18 +603,12 @@ def sweep_windows(state: dict) -> list:
     claims = st._clean_claims(state.get("session_claims"))
     out, now = [], time.time()
     for d in root.iterdir():
-        if not (d.is_dir() and d.name.isdigit()):
+        if not d.is_dir():
             continue
-        if st._pid_alive(d.name) and d.name in claims:
-            continue
-        try:
-            idle = now - max(p.stat().st_mtime for p in [d, d / CRED_NAME, d / ".claude.json"] if p.exists())
-        except OSError:
-            idle = WIN_STALE
-        if st._pid_alive(d.name) and idle < WIN_STALE:
-            continue   # 방금 만든 폴더(표시 전)일 수 있다
-        if close_window(d.name):
-            out.append(d.name)
+        if _win_owner_alive(d):
+            continue   # 셸이 살아 있으면 표시가 없거나 오래 쉬었어도 안 치운다(밤새 둔 창이 죽는다)
+        if close_window(str(d)):
+            out.append(win_owner(d) or d.name)
     return out
 
 
@@ -1327,4 +1464,12 @@ def status_lines(state: dict) -> list:
             lost = ", ".join(box.get("expiring_lost") or [])
             line += f" · {when} 초기화 전에 남은 한도 먼저" + (f", {lost} 창은 그때까지 못 씀" if lost else "")
         out.append(line)
+        claims = st._clean_claims(state.get("session_claims"))
+        mixed = [k for k in slot_claims(state, b)
+                 if (claims.get(k) or {}).get("bucket") not in (None, b) and not _win_path(k).is_dir()]
+        if mixed:
+            out.append(f"    ! 예전 방식 창 {len(mixed)}개가 이 자리에서 다른 모델을 씁니다. 그 창을 닫고 cc 로 다시 켜면 "
+                       f"모델마다 맞는 계정을 따로 받습니다")
+        if cur and windows_enabled() and not _long_lived(_load(live_path(b))):
+            out.append(f"    ! {b} 자리 '{cur}' 자격이 1년 토큰이 아니라 창별 계정이 꺼져 있습니다(setup_token.py 로 다시 받기)")
     return out

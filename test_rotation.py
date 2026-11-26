@@ -4721,6 +4721,13 @@ def case_slot_window_dirs(tmp):
     sp._has_window = lambda keys, procs=None: keys
     sp._long_lived = lambda obj: True
     sp.BASE = tmp
+    real_spawn, spawned = claude_pool._spawn_slot_ensure, []
+    claude_pool._spawn_slot_ensure = lambda b: spawned.append(b)   # 진짜로 띄우면 운영 상태를 건드린다
+    real_started, real_same = st._pid_started, st._same_process
+    starts = {"7201": 100.0, "7202": 100.0, "7204": 100.0}
+    st._pid_started = lambda pid: starts.get(str(pid))
+    st._same_process = lambda pid, started: (None if started is None or starts.get(str(pid)) is None
+                                             else abs(starts[str(pid)] - float(started)) <= 10.0)
     sp.POOL_ROOT, sp.STORE_ROOT, sp.LOG_FILE = tmp / "pool", tmp / "creds" / "slots", tmp / "rotator.log"
     sp.CLAUDE_HOME = tmp / "home"
     (sp.CLAUDE_HOME / "projects").mkdir(parents=True)
@@ -4789,6 +4796,29 @@ def case_slot_window_dirs(tmp):
         check("Opus 자리가 채울 칸은 Opus 뿐(섞이지 않는다)", sp.slot_buckets(st_now, "Opus") == ("Opus",),
               sp.slot_buckets(st_now, "Opus"))
         check("상태줄이 읽는 .slot 도 Fable", (d1 / ".slot").read_text(encoding="utf-8") == "Fable")
+        check("옮겨 간 자리를 바로 확인시킨다(3분 주기를 안 기다림)", spawned[-1:] == ["Fable"], spawned)
+        n_spawn = len(spawned)
+        os.environ["CLAUDE_CONFIG_DIR"] = str(d1)
+        claude_pool.claim_session(7201, model="claude-fable-5-2")
+        del os.environ["CLAUDE_CONFIG_DIR"]
+        check("같은 자리의 시각 갱신은 확인을 또 띄우지 않는다", len(spawned) == n_spawn, spawned)
+        # (2-1) 저장본이 없는 칸(Sonnet)으로 바꾸면 1년 토큰 저장본을 복사해 자리를 만든다(다른 자리에 안 얹힌다)
+        check("Sonnet 저장본은 처음엔 없다", sp.stored_labels("Sonnet") == [])
+        os.environ["CLAUDE_CONFIG_DIR"] = str(sp.win_dir(7202))
+        claude_pool.claim_session(7202, model="claude-sonnet-5-5")
+        del os.environ["CLAUDE_CONFIG_DIR"]
+        st_now = st.load_state()
+        check("Sonnet 자리가 생기고 그 창이 그 자리로 간다",
+              set(sp.stored_labels("Sonnet")) == {"C", "D", "E"} and st_now["session_claims"]["7202"].get("slot") == "Sonnet",
+              (sp.stored_labels("Sonnet"), st_now["session_claims"]["7202"]))
+        check("Opus 자리에는 다른 칸이 안 섞인다", sp.slot_buckets(st_now, "Opus") == ("Opus",), sp.slot_buckets(st_now, "Opus"))
+        sp.ensure("Sonnet", threshold=97.0)   # 배경 확인이 하는 일: 자리를 앉히고 창 폴더를 맞춘다
+        cur_s = sp.slot_current(st.load_state(), "Sonnet")
+        check("Sonnet 자리 계정 자격이 그 창 폴더에 들어간다",
+              cur_s and fp(sp.win_dir(7202) / ".credentials.json") == fp(sp.store_path("Sonnet", cur_s)), cur_s)
+        os.environ["CLAUDE_CONFIG_DIR"] = str(sp.win_dir(7202))
+        claude_pool.claim_session(7202, model="claude-opus-5-5")
+        del os.environ["CLAUDE_CONFIG_DIR"]
         # (3) 자리 계정이 바뀌면 그 자리 창 폴더만 따라간다
         rc, cur = sp.ensure("Opus", threshold=100.0, force_next=True)
         check("Opus 자리 계정이 바뀌면 Opus 창 폴더가 따라간다",
@@ -4808,7 +4838,18 @@ def case_slot_window_dirs(tmp):
         check("입력 기록이 자리 폴더에 남는다",
               "새 줄" in (sp.slot_dir("Opus") / "history.jsonl").read_text(encoding="utf-8"))
         check("창이 만든 폴더는 자리 폴더로 옮긴다", (sp.slot_dir("Opus") / "새폴더" / "a.txt").exists())
-        # (5) 셸이 죽은 창의 폴더는 창 지키기가 치운다
+        # (5) 살아 있는 창은 표시가 없고 오래 쉬었어도 안 치운다(밤새 둔 창). 죽었거나 번호 주인이 바뀐 것만 치운다
+        claude_pool.release_session(7202)
+        old = now - 5 * 3600
+        for f in (sp.win_dir(7202), sp.win_dir(7202) / ".credentials.json", sp.win_dir(7202) / ".claude.json"):
+            os.utime(f, (old, old))
+        sp.tend(claude_pool.PREEMPT_PCT)
+        check("살아 있는 창의 폴더는 표시가 없고 5시간 쉬었어도 그대로", (sp.win_dir(7202) / ".credentials.json").exists())
+        alive.add("7204")
+        sp.prepare_window(7204, "Opus", reclaim=False)
+        starts["7204"] = 99999.0   # 같은 번호를 다른 프로세스가 쓴다
+        sp.tend(claude_pool.PREEMPT_PCT)
+        check("번호 주인이 바뀐 폴더는 치운다", not sp.win_dir(7204).exists())
         alive.discard("7202")
         sp.tend(claude_pool.PREEMPT_PCT)
         check("죽은 창의 폴더를 치운다", not sp.win_dir(7202).exists())
@@ -4821,6 +4862,8 @@ def case_slot_window_dirs(tmp):
     finally:
         (sp.POOL_ROOT, sp.STORE_ROOT, sp.CLAUDE_HOME, sp.LOG_FILE, uc.get_usage, uc.last_status,
          claude_pool.usage_check, st._pid_alive, sp._has_window, sp._read_usage, sp._long_lived, sp.BASE) = real
+        claude_pool._spawn_slot_ensure = real_spawn
+        st._pid_started, st._same_process = real_started, real_same
         os.environ["AIROTATOR_NO_SLOTS"] = "1"
         os.environ.pop("CLAUDE_CONFIG_DIR", None)
         claude_pool.release_session(7201)

@@ -1131,8 +1131,13 @@ def claim_session(pid, model: str | None = None, argv=None, launch: bool = False
     # 창 전용 폴더(2026-11-27)면 자리는 켤 때가 아니라 **지금 모델**을 따라간다. 창 안에서 /model 로
     # 바꾸면 그 모델 자리의 계정 자격을 이 창 폴더에 끼운다(저장본이 없는 칸이면 있던 자리에 남는다).
     win = slot_pool.win_of_env()
-    if win and slot_pool.stored_labels(bucket):
-        slot = bucket
+    if win:
+        try:
+            slot_pool.seed_store(bucket)   # Sonnet·Haiku 처럼 저장본이 없는 칸은 1년 토큰을 복사해 자리를 만든다
+        except Exception:
+            pass
+        if slot_pool.stored_labels(bucket):
+            slot = bucket
     try:
         with st.with_lock(timeout=CLAIM_LOCK_TIMEOUT):
             state = st.load_state()
@@ -1144,8 +1149,13 @@ def claim_session(pid, model: str | None = None, argv=None, launch: bool = False
                 prev = {}
             st.note_session_claim(state, pid, bucket, label, model=want, slot=slot)
             if win and slot:
+                slot_pool.bind_window(win, pid)   # 앱이 만든 창 폴더면 이때 주인 번호를 적는다
                 slot_pool.sync_window(state, win, slot)
             st.save_state(state)
+        if win and slot and (prev.get("slot") != slot or not prev):
+            # 창이 다른 모델 자리로 옮겼거나 표시가 새로 생겼다. 그 자리에 창이 없었으면 창 지키기가 계정을
+            # 안 보고 있었으므로 바닥난 계정이 앉아 있을 수 있다. 3분 주기를 기다리지 않고 바로 확인한다.
+            _spawn_slot_ensure(slot)
     except Exception:
         return None
     # 창 안에서 /model 로 바꾼 경우만 기억한다(상태줄이 바뀐 모델로 부른다). 처음 켤 때의 표시나
@@ -1153,6 +1163,16 @@ def claim_session(pid, model: str | None = None, argv=None, launch: bool = False
     if not launch and prev.get("model") and model_alias(prev.get("model")) != model_alias(want):
         remember_model(want)
     return bucket
+
+
+def _spawn_slot_ensure(bucket: str) -> None:
+    """그 자리 계정을 배경에서 확인한다(바닥이면 갈아끼우고 창 폴더까지 맞춘다). 기다리지 않는다."""
+    try:
+        subprocess.Popen([sys.executable, str(BASE / "claude_pool.py"), "--slot-ensure", str(bucket)],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), close_fds=True)
+    except Exception as e:
+        log(f"자리 {bucket}: 배경 확인 띄우기 실패({type(e).__name__})")
 
 
 def release_session(pid) -> bool:
@@ -2673,6 +2693,19 @@ def main():
         if env_token_mode():
             _tend_env_token()  # 맥: 지금 계정 출입증이 곧 끝나면 봇이 몰리기 전에 미리 갱신
         return tend_windows()
+    if argv[0] == "--slot-ensure":
+        # 창이 그 자리로 막 옮겨 왔을 때 배경에서 부른다: 자리 계정이 그 칸에서 바닥이면 갈아끼운다.
+        if len(argv) < 2 or not (slot_pool.enabled() and slot_pool.stored_labels(argv[1])):
+            return 0
+        rc, cur = slot_pool.ensure(argv[1], threshold=PREEMPT_PCT)
+        return 0
+    if argv[0] == "--window-new":
+        # AI 오피스 앱이 터미널을 띄우기 직전: 창 번호를 아직 모르는 채로 창 전용 폴더를 받는다.
+        bucket = usage_check.bucket_for_model(intended_model(argv[1:])) if usage_check else None
+        rc, path = slot_pool.new_window(bucket)
+        if path:
+            print(path)
+        return rc
     if argv[0] == "--window-prepare":
         # cc 가 켜기 직전: 그 모델 자리를 준비하고 이 창 전용 폴더 경로를 찍는다(못 쓰면 자리 폴더 경로).
         if len(argv) < 2:
