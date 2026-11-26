@@ -121,6 +121,8 @@ def slot_of_dir(path) -> str | None:
                 return b
         except Exception:
             continue
+    if win_of_dir(p):
+        return win_slot(p)   # 창 전용 폴더: 그 창이 지금 앉은 자리(.slot 파일)
     return None
 
 
@@ -178,6 +180,293 @@ def ensure_dir(bucket: str) -> Path:
         except OSError:
             pass
     return d
+
+
+# ── 창 전용 폴더 ───────────────────────────────────────────────────────────────
+# 2026-11-27: 자리 폴더 하나를 그 모델로 켠 창들이 같이 쓰면, 창 안에서 /model 로 바꾼 창이 섞여
+# 한 계정이 두 모델을 다 채워야 했다(Opus 자리의 Fable 창 때문에 초기화가 이른 계정을 못 씀).
+# 창마다 폴더(~/.claude-pool/w/<cc 셸 번호>/)를 따로 주고, 자격 파일만 "그 창이 지금 쓰는 모델의
+# 자리 계정" 것으로 맞춘다. 계정 고르기는 자리(모델) 단위 그대로다. 창의 자리 = 지금 모델 칸이라
+# 한 자리에 다른 모델 창이 섞이지 않는다. 자격이 1년 토큰일 때만 쓴다(같은 30일 자격을 여러 폴더에
+# 두면 갱신 때 서로를 죽인다). 끄기: creds/.no-window-dirs 파일.
+WIN_SUB = "w"
+WIN_SLOT_FILE = ".slot"
+WIN_SEED_FILE = ".seed"
+WIN_COPY = COPY_FILES + ("mcp-needs-auth-cache.json", ".claude.json")
+WIN_STALE = 3600   # 표시도 없고 이만큼 안 건드린 창 폴더는 치운다
+
+
+def windows_enabled() -> bool:
+    return enabled() and not (BASE / "creds" / ".no-window-dirs").exists()
+
+
+def win_dir(pid) -> Path:
+    return POOL_ROOT / WIN_SUB / str(int(pid))
+
+
+def win_of_dir(path) -> str | None:
+    """CLAUDE_CONFIG_DIR 값이 창 전용 폴더면 그 창 번호(문자열). 아니면 None."""
+    if not path:
+        return None
+    try:
+        p = Path(path).resolve()
+        if p.parent == (POOL_ROOT / WIN_SUB).resolve() and p.name.isdigit():
+            return p.name
+    except Exception:
+        pass
+    return None
+
+
+def win_of_env() -> str | None:
+    return win_of_dir(os.environ.get("CLAUDE_CONFIG_DIR"))
+
+
+def win_slot(d) -> str | None:
+    try:
+        name = (Path(d) / WIN_SLOT_FILE).read_text(encoding="utf-8").strip()
+    except Exception:
+        return None
+    return name if name in BUCKETS else None
+
+
+def _is_link(p: Path) -> bool:
+    try:
+        return p.is_junction() or p.is_symlink()
+    except Exception:
+        return False
+
+
+def _long_lived(obj) -> bool:
+    try:
+        import cred_refresh
+        return bool(cred_refresh.is_long_lived(obj))
+    except Exception:
+        return False
+
+
+def _write_atomic(dst: Path, text: str) -> None:
+    tmp = dst.with_name(dst.name + ".swap")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(text)
+    os.replace(tmp, dst)
+
+
+def _fill_win_dir(d: Path, seed: Path) -> None:
+    """창 폴더를 자리 폴더(seed)와 같은 꼴로 채운다. 폴더는 전부 연결, 설정 파일은 사본.
+
+    자리 폴더에만 있는 진짜 폴더(file-history, session-env 등)도 그쪽으로 연결해 창을 닫아도 남게 한다.
+    history.jsonl 은 같은 파일로 묶는다(hardlink). claude 가 덧붙여 쓰는 동안은 창들이 기록을 같이 본다.
+    """
+    d.mkdir(parents=True, exist_ok=True)
+    for src in list(seed.iterdir()) + list(CLAUDE_HOME.iterdir()):
+        if src.name.startswith(".") or (d / src.name).exists() or not src.is_dir():
+            continue
+        try:
+            _junction(d / src.name, src.resolve())
+        except OSError:
+            pass
+    for name in WIN_COPY:
+        src, dst = seed / name, d / name
+        try:
+            if src.exists() and (not dst.exists() or src.stat().st_mtime > dst.stat().st_mtime + 1):
+                shutil.copy2(src, dst)
+        except OSError:
+            pass
+    src, dst = seed / "history.jsonl", d / "history.jsonl"
+    if src.exists() and not dst.exists():
+        try:
+            os.link(src, dst)
+        except OSError:
+            try:
+                shutil.copy2(src, dst)
+            except OSError:
+                pass
+        try:
+            (d / WIN_SEED_FILE).write_text(json.dumps({"seed": str(seed), "history": src.stat().st_size}),
+                                           encoding="utf-8")
+        except OSError:
+            pass
+
+
+def sync_window(state: dict, pid, slot: str | None = None) -> str | None:
+    """창 폴더의 자격을 그 창이 앉은 자리의 지금 계정 것으로 맞춘다. 바꿨으면 그 계정 라벨.
+
+    `slot` 을 주면 그 자리로 옮긴다(창 안에서 /model 을 바꿨을 때). 자리 계정이 아직 없거나 자격이
+    1년 토큰이 아니면 그대로 둔다(다음 창 지키기가 자리를 앉힌 뒤 다시 맞춘다).
+    """
+    try:
+        d = win_dir(pid)
+    except (TypeError, ValueError):
+        return None
+    if not d.is_dir():
+        return None
+    slot = slot or win_slot(d)
+    if slot not in BUCKETS:
+        return None
+    cur = slot_current(state, slot)
+    obj = _load(live_path(slot))
+    if not cur or not isinstance(obj, dict):
+        return None
+    if not _long_lived(obj):
+        log(f"창 {pid}: {slot} 자리 '{cur}' 자격이 1년 토큰이 아니라 창 폴더에 복사하지 않는다")
+        return None
+    try:
+        if win_slot(d) != slot:
+            _write_atomic(d / WIN_SLOT_FILE, slot)
+        mine = _load(d / CRED_NAME)
+        if mine is not None and sa._obj_fingerprint(mine) == sa._obj_fingerprint(obj):
+            return None
+        _write_atomic(d / CRED_NAME, json.dumps(obj))
+    except OSError as e:
+        log(f"창 {pid}: 자격 맞추기 실패({type(e).__name__})")
+        return None
+    info, cfg_path = _load(account_path(slot, cur)), d / ".claude.json"
+    cfg = _load(cfg_path)
+    if isinstance(info, dict) and isinstance(cfg, dict):
+        cfg["oauthAccount"] = info
+        try:
+            _write_atomic(cfg_path, json.dumps(cfg))
+        except OSError:
+            pass
+    log(f"창 {pid}: {slot} 자리 계정 '{cur}' 자격으로 맞춤")
+    return cur
+
+
+def sync_windows(state: dict) -> list:
+    """창 폴더를 쓰는 모든 창의 자격을 제 자리 계정으로 맞춘다(자리 계정이 바뀐 뒤 부른다)."""
+    root = POOL_ROOT / WIN_SUB
+    if not root.is_dir():
+        return []
+    claims = st._clean_claims(state.get("session_claims"))
+    out = []
+    for d in root.iterdir():
+        if not (d.is_dir() and d.name.isdigit()):
+            continue
+        slot = (claims.get(d.name) or {}).get("slot")
+        if sync_window(state, d.name, slot if slot in BUCKETS else None):
+            out.append(d.name)
+    return out
+
+
+def prepare_window(pid, bucket: str | None, reclaim: bool = True) -> tuple:
+    """cc 가 켜기 직전에 부른다. (종료코드, CLAUDE_CONFIG_DIR 로 쓸 폴더 또는 None).
+
+    자리를 준비한 뒤(prepare) 이 창 전용 폴더를 만들어 돌려준다. 창 폴더를 못 쓰는 경우(꺼 둠,
+    1년 토큰 아님, 폴더 만들기 실패)에는 예전처럼 자리 폴더를 돌려준다.
+    """
+    rc, path = prepare(bucket, reclaim=reclaim)
+    if not path or not windows_enabled():
+        return rc, path
+    try:
+        if not _long_lived(_load(live_path(bucket))):
+            return rc, path
+        d = win_dir(pid)
+        _fill_win_dir(d, slot_dir(bucket))
+        _write_atomic(d / WIN_SLOT_FILE, str(bucket))
+        with st.with_lock():
+            state = st.load_state()
+            sync_window(state, pid, bucket)
+        if _load(d / CRED_NAME) is None:
+            return rc, path
+        return rc, str(d)
+    except Exception as e:
+        log(f"창 {pid}: 창 폴더 준비 실패({type(e).__name__}: {e}). 자리 폴더로 켠다")
+        return rc, path
+
+
+def close_window(pid) -> bool:
+    """창이 끝났다: 바뀐 설정과 기록을 자리 폴더로 돌려놓고 창 폴더를 치운다. 치웠으면 True.
+
+    **통째 지우기(rmtree)는 쓰지 않는다.** 안의 폴더는 ~/.claude 로 가는 연결이라 따라 들어가 지우면
+    기록 전체가 사라진다. 연결은 연결만 떼고(rmdir), 파일만 지우고, 진짜 폴더는 자리 폴더로 옮긴다.
+    """
+    try:
+        d = win_dir(pid)
+    except (TypeError, ValueError):
+        return False
+    if not d.is_dir() or win_of_dir(d) is None:
+        return False
+    meta = _load(d / WIN_SEED_FILE) or {}
+    seed = Path(meta["seed"]) if meta.get("seed") else None
+    if seed is None or not seed.is_dir():
+        b = win_slot(d)
+        seed = slot_dir(b) if b else None
+    if seed is not None and seed.is_dir():
+        for name in WIN_COPY:
+            src, dst = d / name, seed / name
+            try:
+                if src.exists() and (not dst.exists() or src.stat().st_mtime > dst.stat().st_mtime + 1):
+                    if name == ".claude.json":
+                        cfg, old = _load(src), _load(dst)
+                        if not isinstance(cfg, dict):
+                            continue
+                        if isinstance(old, dict) and "oauthAccount" in old:
+                            cfg["oauthAccount"] = old["oauthAccount"]   # 계정 표시는 자리 것 그대로
+                        _write_atomic(dst, json.dumps(cfg))
+                    else:
+                        shutil.copy2(src, dst)
+            except OSError:
+                pass
+        src, dst = d / "history.jsonl", seed / "history.jsonl"
+        try:
+            if src.exists() and dst.exists() and not os.path.samefile(src, dst):
+                with open(src, "rb") as f:   # 묶음이 끊겼다(claude 가 새 파일로 바꿔 씀). 덧붙은 만큼만 옮긴다
+                    f.seek(int(meta.get("history") or 0))
+                    tail = f.read()
+                if tail:
+                    with open(dst, "ab") as f:
+                        f.write(tail)
+        except OSError:
+            pass
+    left = False
+    for p in list(d.iterdir()):
+        try:
+            if _is_link(p):
+                if p.is_dir():
+                    os.rmdir(p)
+                else:
+                    p.unlink()
+            elif p.is_dir():
+                if seed is not None and not (seed / p.name).exists():
+                    shutil.move(str(p), str(seed / p.name))
+                else:
+                    left = True
+            else:
+                p.unlink()
+        except OSError:
+            left = True
+    if left:
+        log(f"창 {pid}: 창 폴더에 옮기지 못한 것이 남아 폴더를 그대로 둔다({d})")
+        return False
+    try:
+        d.rmdir()
+    except OSError:
+        return False
+    return True
+
+
+def sweep_windows(state: dict) -> list:
+    """주인 없는 창 폴더를 치운다(셸을 X 로 닫으면 cc 의 정리가 안 돈다). 치운 번호 목록."""
+    root = POOL_ROOT / WIN_SUB
+    if not root.is_dir():
+        return []
+    claims = st._clean_claims(state.get("session_claims"))
+    out, now = [], time.time()
+    for d in root.iterdir():
+        if not (d.is_dir() and d.name.isdigit()):
+            continue
+        if st._pid_alive(d.name) and d.name in claims:
+            continue
+        try:
+            idle = now - max(p.stat().st_mtime for p in [d, d / CRED_NAME, d / ".claude.json"] if p.exists())
+        except OSError:
+            idle = WIN_STALE
+        if st._pid_alive(d.name) and idle < WIN_STALE:
+            continue   # 방금 만든 폴더(표시 전)일 수 있다
+        if close_window(d.name):
+            out.append(d.name)
+    return out
 
 
 # ── 상태 ─────────────────────────────────────────────────────────────────────
@@ -936,6 +1225,7 @@ def ensure(bucket: str, threshold: float = 100.0, force_next: bool = False,
             if got:
                 cur = got
                 _slots(state)[bucket]["reclaim_at"] = time.time()   # switch 가 자리 기록을 새로 써서 지워진다
+        sync_windows(state)   # 자리 계정이 바뀌었으면 창 폴더의 자격도 따라간다
         st.save_state(state)
     return (ENSURE_SWITCHED if own_switched else 0), cur
 
@@ -965,6 +1255,11 @@ def tend(threshold: float) -> list:
     except Exception:
         return []
     switched = []
+    try:
+        for pid in sweep_windows(state):
+            log(f"창 {pid}: 닫힌 창의 폴더를 치웠다")
+    except Exception as e:
+        log(f"창 폴더 치우기 중 오류({type(e).__name__})")
     for b in BUCKETS:
         if not slot_claims(state, b):
             continue
@@ -976,6 +1271,12 @@ def tend(threshold: float) -> list:
         # 3 은 자리 칸이 바닥났을 때만이라, 다른 창의 칸 때문에 갈아탄 것은 계정이 바뀌었는지로 본다
         if rc == ENSURE_SWITCHED or (cur and cur != before):
             switched.append(b)
+    try:
+        if (POOL_ROOT / WIN_SUB).is_dir():
+            with st.with_lock():
+                sync_windows(st.load_state())   # 중간에 빠져나온 확인이 있어도 창 폴더는 맞춰 둔다
+    except Exception as e:
+        log(f"창 폴더 맞추기 중 오류({type(e).__name__})")
     return switched
 
 

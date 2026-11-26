@@ -1128,6 +1128,11 @@ def claim_session(pid, model: str | None = None, argv=None, launch: bool = False
     if not bucket:
         return None
     slot = slot_pool.slot_of_env()   # cc 가 자리 폴더를 물려줬으면 그 자리(없으면 None = 공용 자격)
+    # 창 전용 폴더(2026-11-27)면 자리는 켤 때가 아니라 **지금 모델**을 따라간다. 창 안에서 /model 로
+    # 바꾸면 그 모델 자리의 계정 자격을 이 창 폴더에 끼운다(저장본이 없는 칸이면 있던 자리에 남는다).
+    win = slot_pool.win_of_env()
+    if win and slot_pool.stored_labels(bucket):
+        slot = bucket
     try:
         with st.with_lock(timeout=CLAIM_LOCK_TIMEOUT):
             state = st.load_state()
@@ -1138,6 +1143,8 @@ def claim_session(pid, model: str | None = None, argv=None, launch: bool = False
             except (TypeError, ValueError):
                 prev = {}
             st.note_session_claim(state, pid, bucket, label, model=want, slot=slot)
+            if win and slot:
+                slot_pool.sync_window(state, win, slot)
             st.save_state(state)
     except Exception:
         return None
@@ -2666,6 +2673,15 @@ def main():
         if env_token_mode():
             _tend_env_token()  # 맥: 지금 계정 출입증이 곧 끝나면 봇이 몰리기 전에 미리 갱신
         return tend_windows()
+    if argv[0] == "--window-prepare":
+        # cc 가 켜기 직전: 그 모델 자리를 준비하고 이 창 전용 폴더 경로를 찍는다(못 쓰면 자리 폴더 경로).
+        if len(argv) < 2:
+            return 1
+        bucket = usage_check.bucket_for_model(intended_model(argv[2:])) if usage_check else None
+        rc, path = slot_pool.prepare_window(argv[1], bucket)
+        if path:
+            print(path)
+        return rc
     if argv[0] in ("--slot-prepare", "--slot-check", "--slot-next"):
         # cc 가 켜기 직전(--slot-prepare: 초기화가 이른 계정으로 되돌리기까지), 창이 끝난 뒤
         # (--slot-check: 바닥났나만, 되돌리기 없음), 한도로 끝난 뒤 되켤 때(--slot-next) 부른다.
@@ -2676,8 +2692,18 @@ def main():
         if len(rest) >= 2 and rest[0] == "--window":
             # 끝난 창의 표시 번호. 그 창이 마지막으로 쓰던 모델 칸으로 "한도로 끝났나" 를 본다(--slot-check)
             window_bucket = _claimed_bucket(rest[1])
+            win_pid = rest[1]
             rest = rest[2:]
+        else:
+            win_pid = None
         bucket = usage_check.bucket_for_model(intended_model(rest)) if usage_check else None
+        try:
+            own_dir = win_pid is not None and slot_pool.win_dir(win_pid).is_dir()
+        except (TypeError, ValueError):
+            own_dir = False
+        if own_dir and window_bucket and slot_pool.stored_labels(window_bucket):
+            # 창 전용 폴더의 창은 지금 모델의 자리에 앉아 있다. 켤 때 모델이 아니라 그 자리를 본다
+            bucket, window_bucket = window_bucket, None
         if argv[0] == "--slot-next":
             if not (bucket and slot_pool.enabled() and slot_pool.stored_labels(bucket)):
                 return 0
@@ -2731,6 +2757,10 @@ def main():
             print("사용법: python claude_pool.py --unclaim <프로세스번호>")
             return 1
         release_session(argv[1])
+        try:
+            slot_pool.close_window(argv[1])   # 창 전용 폴더를 썼으면 설정을 돌려놓고 치운다
+        except Exception as e:
+            log(f"창 {argv[1]}: 창 폴더 치우기 중 오류({type(e).__name__})")
         return 0
     if argv[0] == "--":
         try:

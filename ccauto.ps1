@@ -52,7 +52,9 @@ while ($true) {
         }
     }
     if ($null -eq $slotDir) {
-        $slotOut = (python $POOL --slot-prepare @runArgs | Out-String).Trim()
+        # 창 전용 폴더(2026-11-27): 이 창만 쓰는 설정 폴더를 받는다. 창 안에서 /model 로 바꾸면 순환기가
+        # 그 모델에 맞는 계정 자격을 이 폴더에 끼운다(예전엔 같은 모델로 켠 창들이 폴더 하나를 같이 썼다).
+        $slotOut = (python $POOL --window-prepare $PID @runArgs | Out-String).Trim()
         if ($slotOut) { $slotDir = $slotOut.Split("`n")[-1].Trim() }
     }
     if ($slotDir) {
@@ -96,7 +98,7 @@ while ($true) {
         Write-Host ""
         Write-Host "[자동순환] 한도 도달 감지 -> 다음 계정으로 전환합니다..." -ForegroundColor Yellow
         if (-not $switchedAlready) {
-            if ($slotDir) { python $POOL --slot-next @runArgs | Out-Null } else { python $POOL --next @runArgs }
+            if ($slotDir) { python $POOL --slot-next --window $PID @runArgs | Out-Null } else { python $POOL --next @runArgs }
         }
         # 이어받기 인자가 아직 없고, 사용자가 --resume 으로 특정 대화를 고른 게 아니면 붙인다
         $hasResume = ($runArgs -contains "--continue") -or ($runArgs -contains "-c") -or ($runArgs -contains "--resume") -or ($runArgs -contains "-r")

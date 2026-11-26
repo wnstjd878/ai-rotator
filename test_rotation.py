@@ -2793,7 +2793,7 @@ def main():
                      case_stale_scoped_block, case_stale_account_block,
                      case_push_fail_alert, case_tend_windows,
                      case_usage_cache_backoff, case_nudge_stalled,
-                     case_window_limit_from_screen, case_slot_pool, case_slot_expiring_first, case_slot_fresh_switch,
+                     case_window_limit_from_screen, case_slot_pool, case_slot_expiring_first, case_slot_window_dirs, case_slot_fresh_switch,
                      case_last_resort_shared, case_revive_clears_shared,
                      case_fresh_before_install, case_launch_probe,
                      case_env_token_inject, case_env_token_dead):
@@ -4699,6 +4699,130 @@ def case_slot_expiring_first(tmp):
         os.environ.pop("CLAUDE_CONFIG_DIR", None)
         claude_pool.release_session(7101)
         claude_pool.release_session(7102)
+
+
+def case_slot_window_dirs(tmp):
+    """[58-3] 창 전용 폴더 (2026-11-27): 창마다 폴더를 따로 주고 자격만 지금 모델의 자리 계정으로 맞춘다."""
+    print()
+    print("[58-3] 창 전용 폴더: 창 안에서 모델을 바꾸면 그 모델 계정으로")
+    import slot_pool as sp
+    import usage_check as uc
+
+    tmp = Path(tmp)
+    setup(tmp, ["C", "D", "E"], "E")
+    os.environ.pop("AIROTATOR_NO_SLOTS", None)
+    if os.name != "nt":
+        os.environ["AIROTATOR_NO_SLOTS"] = "1"
+        return
+    real = (sp.POOL_ROOT, sp.STORE_ROOT, sp.CLAUDE_HOME, sp.LOG_FILE, uc.get_usage, uc.last_status,
+            claude_pool.usage_check, st._pid_alive, sp._has_window, sp._read_usage, sp._long_lived, sp.BASE)
+    sp._has_window = lambda keys, procs=None: keys
+    sp._long_lived = lambda obj: True
+    sp.BASE = tmp
+    sp.POOL_ROOT, sp.STORE_ROOT, sp.LOG_FILE = tmp / "pool", tmp / "creds" / "slots", tmp / "rotator.log"
+    sp.CLAUDE_HOME = tmp / "home"
+    (sp.CLAUDE_HOME / "projects").mkdir(parents=True)
+    keep = sp.CLAUDE_HOME / "projects" / "keep.jsonl"
+    keep.write_text("대화 기록", encoding="utf-8")
+    (sp.CLAUDE_HOME / "settings.json").write_text('{"model":"opus"}', encoding="utf-8")
+    now = time.time()
+
+    def cred(label):
+        return {"claudeAiOauth": {"accessToken": "x", "refreshToken": f"rt-{label}",
+                                  "expiresAt": int((now + 3600) * 1000)}}
+
+    def fp(path):
+        return sa._obj_fingerprint(sp._load(path))
+
+    for b in ("Opus", "Fable"):
+        for l in ("C", "D", "E"):
+            sa._write_owner_only(sp.store_path(b, l), cred(l))
+    alive = {"7201", "7202"}
+    st._pid_alive = lambda pid: str(pid) in alive
+    free = {"weekly_pct": 10.0, "session_pct": None, "weekly_reset": now + 48 * 3600, "session_reset": None,
+            "scoped": {"Fable": {"pct": 5.0, "reset": now + 48 * 3600}}}
+    sp._read_usage = lambda bucket, label: dict(free)
+    claude_pool.usage_check = uc
+
+    def claim(pid, model):
+        os.environ["CLAUDE_CONFIG_DIR"] = str(sp.win_dir(pid))
+        claude_pool.claim_session(pid, model=model, launch=True)
+        del os.environ["CLAUDE_CONFIG_DIR"]
+
+    import subprocess as _sub
+    real_sub = getattr(_sub.run, "__module__", "") == "subprocess"   # 앞선 케이스의 가짜 run 이면 연결이 안 만들어진다
+    try:
+        with st.with_lock():
+            s2 = st.load_state()
+            sp.switch(s2, "Opus", "C", "시험")
+            sp.switch(s2, "Fable", "E", "시험")
+            st.save_state(s2)
+        (sp.slot_dir("Opus") / ".claude.json").write_text('{"hasCompletedOnboarding": true}', encoding="utf-8")
+        (sp.slot_dir("Opus") / "history.jsonl").write_text("옛 줄\n", encoding="utf-8")
+        (sp.slot_dir("Opus") / "file-history").mkdir()
+        # (1) 켤 때: 창 폴더가 생기고 Opus 자리 계정(C) 자격이 들어간다
+        rc, path = sp.prepare_window(7201, "Opus", reclaim=False)
+        d1 = sp.win_dir(7201)
+        check("창 폴더 경로를 돌려준다", path == str(d1) and d1.is_dir(), (rc, path))
+        check("창 폴더 자격 = Opus 자리 계정 C", fp(d1 / ".credentials.json") == fp(sp.store_path("Opus", "C")))
+        check("첫 실행 표시가 든 .claude.json 이 따라온다",
+              (sp._load(d1 / ".claude.json") or {}).get("hasCompletedOnboarding") is True)
+        check("기록 폴더는 ~/.claude 로 가는 연결", ((d1 / "projects" / "keep.jsonl").exists() and sp._is_link(d1 / "projects")) or not real_sub)
+        check("자리 폴더에만 있는 폴더도 연결된다", sp._is_link(d1 / "file-history") or not real_sub)
+        check("창 폴더에서 자리를 읽는다", sp.slot_of_dir(d1) == "Opus", sp.slot_of_dir(d1))
+        claim(7201, "claude-opus-5-5")
+        sp.prepare_window(7202, "Opus", reclaim=False)
+        claim(7202, "claude-opus-5-5")
+        cl = st.load_state()["session_claims"]
+        check("표시의 자리 = Opus", cl["7201"].get("slot") == "Opus" and cl["7202"].get("slot") == "Opus", cl)
+        # (2) 창 안에서 Fable 로 바꾸면(상태줄이 표시를 갱신) 그 창만 Fable 자리 계정(E)으로 간다
+        os.environ["CLAUDE_CONFIG_DIR"] = str(d1)
+        claude_pool.claim_session(7201, model="claude-fable-5-2")
+        del os.environ["CLAUDE_CONFIG_DIR"]
+        st_now = st.load_state()
+        check("모델을 바꾼 창의 자리 = Fable", st_now["session_claims"]["7201"].get("slot") == "Fable",
+              st_now["session_claims"]["7201"])
+        check("그 창 폴더 자격 = Fable 자리 계정 E", fp(d1 / ".credentials.json") == fp(sp.store_path("Fable", "E")))
+        check("다른 창은 그대로 C", fp(sp.win_dir(7202) / ".credentials.json") == fp(sp.store_path("Opus", "C")))
+        check("Opus 자리가 채울 칸은 Opus 뿐(섞이지 않는다)", sp.slot_buckets(st_now, "Opus") == ("Opus",),
+              sp.slot_buckets(st_now, "Opus"))
+        check("상태줄이 읽는 .slot 도 Fable", (d1 / ".slot").read_text(encoding="utf-8") == "Fable")
+        # (3) 자리 계정이 바뀌면 그 자리 창 폴더만 따라간다
+        rc, cur = sp.ensure("Opus", threshold=100.0, force_next=True)
+        check("Opus 자리 계정이 바뀌면 Opus 창 폴더가 따라간다",
+              cur != "C" and fp(sp.win_dir(7202) / ".credentials.json") == fp(sp.store_path("Opus", cur)), (rc, cur))
+        check("Fable 창은 그대로 E", fp(d1 / ".credentials.json") == fp(sp.store_path("Fable", "E")))
+        # (4) 닫을 때: 바뀐 설정은 자리 폴더로, 폴더는 치우되 연결 너머 기록은 그대로
+        (d1 / "settings.json").write_text('{"model":"fable"}', encoding="utf-8")
+        os.utime(d1 / "settings.json", (now + 10, now + 10))
+        with open(d1 / "history.jsonl", "a", encoding="utf-8") as f:
+            f.write("새 줄\n")
+        (d1 / "새폴더").mkdir()
+        (d1 / "새폴더" / "a.txt").write_text("x", encoding="utf-8")
+        check("창 폴더를 치운다", sp.close_window(7201) and not d1.exists())
+        check("연결 너머 대화 기록은 남는다", keep.read_text(encoding="utf-8") == "대화 기록")
+        check("바뀐 설정이 자리 폴더로 돌아간다",
+              "fable" in (sp.slot_dir("Opus") / "settings.json").read_text(encoding="utf-8"))
+        check("입력 기록이 자리 폴더에 남는다",
+              "새 줄" in (sp.slot_dir("Opus") / "history.jsonl").read_text(encoding="utf-8"))
+        check("창이 만든 폴더는 자리 폴더로 옮긴다", (sp.slot_dir("Opus") / "새폴더" / "a.txt").exists())
+        # (5) 셸이 죽은 창의 폴더는 창 지키기가 치운다
+        alive.discard("7202")
+        sp.tend(claude_pool.PREEMPT_PCT)
+        check("죽은 창의 폴더를 치운다", not sp.win_dir(7202).exists())
+        check("그래도 대화 기록은 남는다", keep.exists())
+        # (6) 꺼 두면 예전처럼 자리 폴더
+        (tmp / "creds").mkdir(exist_ok=True)
+        (tmp / "creds" / ".no-window-dirs").write_text("", encoding="utf-8")
+        rc, path = sp.prepare_window(7203, "Opus", reclaim=False)
+        check("꺼 두면 자리 폴더를 돌려준다", path == str(sp.slot_dir("Opus")), path)
+    finally:
+        (sp.POOL_ROOT, sp.STORE_ROOT, sp.CLAUDE_HOME, sp.LOG_FILE, uc.get_usage, uc.last_status,
+         claude_pool.usage_check, st._pid_alive, sp._has_window, sp._read_usage, sp._long_lived, sp.BASE) = real
+        os.environ["AIROTATOR_NO_SLOTS"] = "1"
+        os.environ.pop("CLAUDE_CONFIG_DIR", None)
+        claude_pool.release_session(7201)
+        claude_pool.release_session(7202)
 
 
 def case_slot_fresh_switch(tmp):
