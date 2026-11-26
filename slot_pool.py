@@ -649,6 +649,11 @@ def _last_resort(state: dict, bucket: str, cur: str, need=None, sort_by: str | N
     if not switch(state, bucket, nxt, f"{hit_name} 칸 100% 소진, 마지막 수단(남은 {100 - pct:.0f}%)"):
         _slots(state).setdefault(bucket, {})["last_resort_at"] = time.time()
         return None
+    # 마지막 수단으로 앉힌 계정이라고 적어 둔다. 이 계정은 97~99% 라서, 표시가 없으면 다음 창 지키기(97%)가
+    # 곧바로 밀어내고 그 다음 회차가 마지막 수단으로 도로 데려와 3분마다 왕복한다(2026-11-26 실사고:
+    # Opus 자리 B(주간 99%) ↔ C(Fable 100%) 를 30분 넘게 오가며 한 번에 90초씩 잠금을 쥐어
+    # cc 화면이 "잠금을 60초 동안 못 얻었습니다" 로 죽었다). 다른 계정으로 바뀌면 switch() 가 표시를 지운다.
+    _slots(state)[bucket]["last_resort"] = nxt
     # 옮긴 뒤에 막힌 기록(97% 에서 적힌 것)을 지운다. 안 지우면 다음 회차에 조회가 429 일 때
     # 기록만 보고 멀쩡한 이 계정을 바닥으로 본다. 방금 실제로 100% 미만을 읽었다.
     box2 = dict(state.get("scoped_blocked") or {})
@@ -726,7 +731,9 @@ def ensure(bucket: str, threshold: float = 100.0, force_next: bool = False,
             if force_next:
                 force_next = False
             else:
-                bad, read = _exhausted_kinds(state, cur, bucket, threshold, wanted)
+                # 마지막 수단으로 앉힌 계정은 100% 가 돼야 옮긴다(_last_resort 의 표시). 97% 로 재면 왕복한다
+                thr = 100.0 if (_slots(state).get(bucket) or {}).get("last_resort") == cur else threshold
+                bad, read = _exhausted_kinds(state, cur, bucket, thr, wanted)
                 # 저장본을 재발급했을 수 있다(401 뒤). 다시 읽기가 429 등으로 실패해도 갱신은 됐을 수 있으니
                 # 읽었는지와 상관없이 맞춘다(바뀐 게 없으면 아무것도 안 한다)
                 sync_creds(bucket, cur)

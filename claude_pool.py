@@ -1336,6 +1336,9 @@ def _revive_account_blocks(state: dict, usages: dict | None = None,
     return freed
 
 
+REMEMBER_LOCK_WAIT = 5  # 화면이 읽은 사용량을 적으려고 잠금을 기다리는 상한(초)
+
+
 def _remember_and_revive(seen) -> set:
     """화면이 읽은 사용량을 기록하면서 낡은 계정 막힘도 같이 푼다. 푼 계정 집합.
 
@@ -1346,13 +1349,22 @@ def _remember_and_revive(seen) -> set:
     if not pairs:
         return set()
     freed = []
-    with st.with_lock():
+    try:
+        lock = st.with_lock(timeout=REMEMBER_LOCK_WAIT)
+        lock.__enter__()
+    except st.LockTimeout:
+        # 화면 표시용 기록일 뿐이다. 창 지키기가 잠금을 오래 쥐고 있어도 cc 가 죽으면 안 된다
+        # (2026-11-26: 60초 기다린 뒤 오류 화면으로 끝났다). 이번엔 건너뛰고 다음 화면에서 적는다.
+        return set()
+    try:
         s = st.prune_blocked(st.load_state())
         for l, u in pairs:
             st.note_usage(s, l, u)
             st.note_weekly_reset(s, l, u.get("weekly_reset"))
         freed = _revive_account_blocks(s, dict(pairs), probe=False)
         st.save_state(s)
+    finally:
+        lock.__exit__(None, None, None)
     return set(freed)
 
 

@@ -4409,6 +4409,16 @@ def case_slot_pool(tmp):
               again == [] and sp.slot_current(st.load_state(), "Fable") == "C", again)
         check("이어가기 판단은 100% 기준: C 97% 면 쓸 수 있음",
               claude_pool._usable_now("claude-fable-5-1", "slot:Fable") is True)
+        # 2026-11-26 실사고: 마지막 수단으로 앉힌 계정을 다음 창 지키기가 97% 로 재어 밀어내고, 그 다음 회차가
+        # 마지막 수단으로 도로 데려와 3분마다 왕복했다. B 의 막힘 기록이 걷혀 고를 수 있게 돼도 C 에 그대로 있어야 한다.
+        with st.with_lock():
+            s2 = st.load_state()
+            s2["scoped_blocked"] = {k: v for k, v in (s2.get("scoped_blocked") or {}).items() if k != "B"}
+            st.save_state(s2)
+        again = sp.tend(claude_pool.PREEMPT_PCT)
+        check("마지막 수단 계정(C 97%)은 다른 계정을 고를 수 있어도 100% 전엔 안 밀어낸다",
+              again == [] and sp.slot_current(st.load_state(), "Fable") == "C",
+              (again, sp.slot_current(st.load_state(), "Fable")))
         table.update({"C": fab(100.0)})
         with st.with_lock():
             s2 = st.load_state()
