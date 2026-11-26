@@ -369,7 +369,7 @@ def _helper_main(argv) -> int:
                     # 한도 고르기 창을 Esc(취소)로 닫는다. 1번(기다리기)·3번(유료 사용량)을 고르지 않는다
                     h = k.CreateFileW("CONIN$", 0xC0000000, 3, None, 3, 0, None)
                     try:
-                        _put(k, h, "", vk=0x1B)
+                        _put(k, h, "\x1b", vk=0x1B)
                     finally:
                         k.CloseHandle(h)
                     time.sleep(1.5)

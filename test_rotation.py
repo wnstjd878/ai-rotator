@@ -3949,6 +3949,26 @@ def case_nudge_stalled(tmp):
     check("'continuing automatically' 대기 표시가 붙어도 멈춤", vw["stalled"] and vw["input_empty"], vw)
     normal = ["● 끝났습니다", "✻ Worked for 3m · done", rule, "❯", rule, status_o]
     check("평소 끝난 창은 멈춤 아님", not sn.parse_screen(normal)["stalled"])
+    # 2026-11-26 실측: 한도 뒤 배경 작업자도 같은 한도로 죽은 알림이 ● 로 붙는다. 새 답변이 아니다
+    agent_dead = ["  Ran 1 shell command",
+                  "  ⎿  You've hit your weekly limit · resets Nov 28, 9pm (Asia/Seoul)",
+                  "     /usage-credits to finish what you’re working on.", "",
+                  "✻ Waiting for 1 background agent to finish", "",
+                  "● Agent \"세일즈페이지 결제\" failed: Agent terminated early due to an API error: You've hit your weekly",
+                  "  limit · resets Nov 28, 9pm (Asia/Seoul) (error type rate_limit, HTTP 429)",
+                  rule, ">", rule, status_o]
+    vd = sn.parse_screen(agent_dead)
+    check("배경 작업자 한도 실패 알림이 붙어도 멈춤", vd["stalled"] and vd["input_empty"], vd)
+    # 2026-11-26 실측: 새 판 claude 의 한도 고르기 창. 입력 칸이 없지만 멈춤이고, 넣기 전에 Esc 로 닫는다
+    menu = agent_dead[:5] + ["Background update waiting while this panel is open", rule,
+                             "  What do you want to do?", "",
+                             "  > 1. Stop and wait for limit to reset",
+                             "    2. Wait here, then continue automatically at Nov 28, 9pm",
+                             "    3. Switch to usage credits", "", "  Enter to confirm · Esc to cancel"]
+    vm = sn.parse_screen(menu)
+    check("한도 고르기 창 = 멈춤 + 닫기 표시", vm["stalled"] and vm.get("limit_menu") and vm["limit"], vm)
+    check("답변 속 고르기 문구만으로는 멈춤 아님",
+          not sn.parse_screen(["● Stop and wait for limit to reset 을 고르세요", rule, ">", rule, status_o])["stalled"])
     # 2026-10-14 실측 화면: 계정을 갈아끼우다 열쇠가 겹쳐 로그인 만료로 멈춘 창(4개)
     auth = ["  Ran 1 shell command", "", "● Login expired · Please run /login", "",
             "✻ Churned for 1m 5s · done 오전 8:24", rule, ">", rule, status_o]
@@ -4418,7 +4438,7 @@ def case_slot_pool(tmp):
             s2["scoped_blocked"] = {k: v for k, v in (s2.get("scoped_blocked") or {}).items() if k != "B"}
             st.save_state(s2)
         again = sp.tend(claude_pool.PREEMPT_PCT)
-        check("마지막 수단 계정(C 97%)은 다른 계정을 고를 수 있어도 100% 전엔 안 밀어낸다",
+        check("마지막 수단 계정(C 97%)은 다른 계정을 고를 수 있어도 99% 전엔 안 밀어낸다",
               again == [] and sp.slot_current(st.load_state(), "Fable") == "C",
               (again, sp.slot_current(st.load_state(), "Fable")))
         table.update({"C": fab(100.0)})
