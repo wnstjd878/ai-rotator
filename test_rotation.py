@@ -4854,6 +4854,35 @@ def case_slot_window_dirs(tmp):
         sp.tend(claude_pool.PREEMPT_PCT)
         check("죽은 창의 폴더를 치운다", not sp.win_dir(7202).exists())
         check("그래도 대화 기록은 남는다", keep.exists())
+        # (5-1) 앱이 띄우는 터미널: 번호를 모르는 채로 폴더를 받고, 표시 때 주인이 적힌다
+        rc, apath = sp.new_window("Opus")
+        ad = Path(apath)
+        check("앱용 창 폴더를 돌려준다(이름은 번호가 아니다)",
+              ad.parent == sp.POOL_ROOT / "w" and not ad.name.isdigit() and (ad / ".credentials.json").exists(), apath)
+        check("주인을 아직 모르면 None, 방금 만든 폴더는 안 치운다",
+              sp.win_owner(ad) is None and sp.sweep_windows(st.load_state()) == [] and ad.is_dir())
+        alive.add("7301"); starts["7301"] = 500.0
+        os.environ["CLAUDE_CONFIG_DIR"] = apath
+        claude_pool.claim_session(7301, model="claude-opus-5-5", launch=True)
+        st_now = st.load_state()
+        check("표시 때 주인 번호가 적히고 번호로 폴더를 찾는다",
+              sp.win_owner(ad) == "7301" and sp.win_dir(7301) == ad and st_now["session_claims"]["7301"].get("slot") == "Opus",
+              (sp.win_owner(ad), st_now["session_claims"].get("7301")))
+        claude_pool.claim_session(7301, model="claude-fable-5-2")
+        del os.environ["CLAUDE_CONFIG_DIR"]
+        check("앱 터미널도 모델을 바꾸면 Fable 자리 계정으로",
+              fp(ad / ".credentials.json") == fp(sp.store_path("Fable", sp.slot_current(st.load_state(), "Fable")))
+              and (ad / ".slot").read_text(encoding="utf-8") == "Fable",
+              (sp.slot_current(st.load_state(), "Fable"), (ad / ".slot").read_text(encoding="utf-8"), st.load_state()["session_claims"].get("7301")))
+        alive.discard("7301")
+        sp.tend(claude_pool.PREEMPT_PCT)
+        check("앱 터미널이 끝나면 폴더를 치운다", not ad.exists() and keep.exists())
+        rc, apath2 = sp.new_window("Opus")
+        old = now - 2 * sp.WIN_UNCLAIMED
+        os.utime(Path(apath2) / ".slot", (old, old))
+        sp.tend(claude_pool.PREEMPT_PCT)
+        check("띄우다 만 폴더(주인 없이 10분)는 치운다", not Path(apath2).exists())
+        claude_pool.release_session(7301)
         # (6) 꺼 두면 예전처럼 자리 폴더
         (tmp / "creds").mkdir(exist_ok=True)
         (tmp / "creds" / ".no-window-dirs").write_text("", encoding="utf-8")

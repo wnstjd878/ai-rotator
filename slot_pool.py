@@ -268,8 +268,15 @@ def bind_window(d, pid) -> None:
         return
     try:
         key = str(int(pid))
-        if win_owner(d) != key:
-            _write_atomic(d / WIN_OWNER_FILE, json.dumps({"pid": key, "started": st._pid_started(key)}))
+        cur = win_owner(d)
+        if cur == key:
+            return
+        if cur is not None and _win_owner_alive(d):
+            # 이미 살아 있는 주인이 있다. 다른 번호로 덮으면 그 터미널의 표시가 끊기고 폴더가 남의 것이 된다
+            # (2026-11-27 시험: 다른 창의 표시 번호가 환경변수로 새어 들어와 주인이 바뀌었다)
+            log(f"창 폴더 {d.name}: 주인 {cur} 이 살아 있어 {key} 로 바꾸지 않는다")
+            return
+        _write_atomic(d / WIN_OWNER_FILE, json.dumps({"pid": key, "started": st._pid_started(key)}))
     except (TypeError, ValueError, OSError):
         pass
 
@@ -472,7 +479,15 @@ def new_window(bucket: str | None) -> tuple:
         seed_store(bucket)
     except Exception:
         pass
-    rc, path = prepare(bucket, reclaim=True)
+    # 자리에 계정이 이미 앉아 있으면 사용량 조회 없이 폴더만 만든다(앱은 이 호출을 기다리며 멈춘다. 조회까지
+    # 하면 7초가 걸렸다). 그 계정이 바닥인지는 표시 때 배경 확인(--slot-ensure)과 3분 주기 창 지키기가 본다.
+    seated = False
+    try:
+        seated = bool(bucket and enabled() and stored_labels(bucket) and slot_current(st.load_state(), bucket)
+                      and _load(live_path(bucket)) is not None)
+    except Exception:
+        seated = False
+    rc, path = (0, str(slot_dir(bucket))) if seated else prepare(bucket, reclaim=True)
     if not path or not windows_enabled():
         return rc, path
     try:
