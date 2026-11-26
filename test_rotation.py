@@ -4603,6 +4603,7 @@ def case_slot_expiring_first(tmp):
         return
     real = (sp.POOL_ROOT, sp.STORE_ROOT, sp.CLAUDE_HOME, sp.LOG_FILE, uc.get_usage, uc.last_status,
             claude_pool.usage_check, st._pid_alive, sp._has_window, sp._read_usage)
+    real_soon, sp.EXPIRING_SOON = sp.EXPIRING_SOON, 12 * 3600   # 기본은 꺼져 있다. 이 케이스만 켠다
     sp._has_window = lambda keys, procs=None: keys
     sp.POOL_ROOT, sp.STORE_ROOT, sp.LOG_FILE = tmp / "pool", tmp / "creds" / "slots", tmp / "rotator.log"
     sp.CLAUDE_HOME = tmp / "home"
@@ -4695,6 +4696,7 @@ def case_slot_expiring_first(tmp):
     finally:
         (sp.POOL_ROOT, sp.STORE_ROOT, sp.CLAUDE_HOME, sp.LOG_FILE, uc.get_usage, uc.last_status,
          claude_pool.usage_check, st._pid_alive, sp._has_window, sp._read_usage) = real
+        sp.EXPIRING_SOON = real_soon
         os.environ["AIROTATOR_NO_SLOTS"] = "1"
         os.environ.pop("CLAUDE_CONFIG_DIR", None)
         claude_pool.release_session(7101)
