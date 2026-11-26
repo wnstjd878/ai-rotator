@@ -2728,9 +2728,10 @@ def case_revive_clears_shared(tmp):
     setup(tmp, ["A", "B", "C", "D"], "A")
     now = time.time()
     fake = FakeShared()
-    real = (st.shared_state, sp.stored_labels, sp._read_usage, sp.usage_check)
+    real = (st.shared_state, sp.stored_labels, sp._read_usage, sp.usage_check, sp.LOG_FILE)
     st.shared_state = fake
     sp.usage_check = uc
+    sp.LOG_FILE = Path(tmp) / "rotator.log"   # 진짜 rotator.log 에 "'D' 막힘을 풉니다" 를 남기지 않게(2026-11-26)
     sp.stored_labels = lambda b: ["A", "D"]
     usage = {"A": {"weekly_pct": 90, "session_pct": 10, "scoped": {"Fable": {"pct": 100.0}}},
              "D": {"weekly_pct": 4, "session_pct": 10, "scoped": {"Fable": {"pct": 8.0}}}}
@@ -2748,7 +2749,7 @@ def case_revive_clears_shared(tmp):
         check("병합 뒤에도 D 는 안 막혀 있다", not st.is_scoped_blocked(merged, "D", "Fable"))
         check("바닥인 A 는 그대로 막혀 있다", st.is_scoped_blocked(merged, "A", "Fable"))
     finally:
-        st.shared_state, sp.stored_labels, sp._read_usage, sp.usage_check = real
+        st.shared_state, sp.stored_labels, sp._read_usage, sp.usage_check, sp.LOG_FILE = real
 
 
 def main():
@@ -4255,7 +4256,8 @@ def case_slot_pool(tmp):
         rc, _ = sp.prepare("Opus")
         uc.get_usage = orig_get
         check("지금 계정 B 가 가장 이르면 B 그대로, 다른 계정은 안 읽는다",
-              sp.slot_current(st.load_state(), "Opus") == "B" and reads == ["B"], (reads,))
+              sp.slot_current(st.load_state(), "Opus") == "B" and set(reads) == {"B"}, (reads,))
+        # 잠금 전 미리 읽기 + 잠금 안 읽기로 B 를 두 번 부른다. 실제로는 두 번째가 2분 임시 저장에서 끝나 조회는 한 번이다
         # (12) 2026-09-13 실사고: Fable 자리에 Fable 창 하나(7001) + Opus 로 바꾼 창 둘. A 가 5시간 한도,
         #      B·C 는 Fable 칸만 바닥. 옛 코드는 "Fable 이 남은 계정이 없다" 며 A 에 3시간 넘게 눌러앉았다.
         with st.with_lock():

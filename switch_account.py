@@ -348,7 +348,8 @@ def _write_owner_only(dest: Path, obj, keep_long: bool = False) -> bool:
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
         fh.write(json.dumps(obj))
-    os.replace(tmp, dest)
+    from pool_state import replace_retry   # 읽는 중인 파일이라 거부되면 잠깐 뒤 다시(윈도우)
+    replace_retry(tmp, dest)
     return True
 
 

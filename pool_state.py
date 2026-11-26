@@ -169,10 +169,33 @@ def _unlock_windows(fh):
         pass
 
 
+LONG_HOLD = 20  # 잠금을 이 초보다 오래 잡으면 rotator.log 에 누가 얼마나 잡았는지 남긴다
+
+
+def _note_long_hold(got_at) -> None:
+    """잠금을 오래 잡은 곳을 기록한다. 다른 프로세스는 LOCK_TIMEOUT(60초)까지만 기다리므로,
+    오래 잡는 곳이 생기면 cc·봇이 "잠금을 못 얻었습니다" 로 죽는다(2026-11-26). 그때 범인을 바로 찾게 한다."""
+    if got_at is None:
+        return
+    held = time.time() - got_at
+    if held < LONG_HOLD:
+        return
+    try:
+        import traceback
+        frames = [f for f in traceback.extract_stack()[:-3] if "contextlib" not in f.filename]
+        where = " ← ".join(f"{Path(f.filename).stem}.{f.name}" for f in reversed(frames[-3:]))
+        line = time.strftime("%Y-%m-%d %H:%M:%S") + f" 잠금을 {held:.0f}초 잡음({where}, 프로세스 {os.getpid()})\n"
+        with open(BASE / "rotator.log", "a", encoding="utf-8") as fh:
+            fh.write(line)
+    except Exception:
+        pass
+
+
 @contextmanager
 def with_lock(timeout: int = LOCK_TIMEOUT):
     """계정 교체 구간을 직렬화한다. 잠금 안에서만 상태를 바꿀 것."""
     LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
+    got_at = None
     fh = open(LOCK_FILE, "a+b")
     try:
         fh.seek(0)
@@ -183,8 +206,10 @@ def with_lock(timeout: int = LOCK_TIMEOUT):
             _lock_windows(fh, timeout)
         else:
             _lock_posix(fh, timeout)
+        got_at = time.time()
         yield
     finally:
+        _note_long_hold(got_at)
         if os.name == "nt":
             _unlock_windows(fh)
         fh.close()
@@ -672,11 +697,28 @@ def load_state() -> dict:
     return out
 
 
+def replace_retry(src, dest, tries: int = 20, gap: float = 0.1) -> None:
+    """os.replace 를 하되, 윈도우에서 다른 프로세스가 그 파일을 읽는 순간이라 거부되면 잠깐 뒤 다시 한다.
+
+    윈도우는 누가 파일을 열어 둔 동안 그 자리로 바꿔치기하면 PermissionError(액세스 거부)를 낸다.
+    state.json 은 잠금 없이 읽는 곳이 많아(창 지키기의 미리 읽기, 상태줄 등) 드물게 겹친다
+    (2026-11-26 시험에서 매번 다른 자리로 재현). 읽기는 금방 끝나므로 최대 2초 다시 해 본다.
+    """
+    for i in range(tries):
+        try:
+            os.replace(src, dest)
+            return
+        except PermissionError:
+            if os.name != "nt" or i == tries - 1:
+                raise
+            time.sleep(gap)
+
+
 def save_state(state: dict) -> None:
     """원자 저장 — 임시 파일에 쓴 뒤 바꿔치기해서 반쯤 쓰인 파일이 안 남게."""
     tmp = STATE_FILE.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, STATE_FILE)
+    replace_retry(tmp, STATE_FILE)
 
 
 def prune_blocked(state: dict, now: float | None = None) -> dict:

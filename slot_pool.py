@@ -680,6 +680,41 @@ def _pick_or_revive(state: dict, bucket: str, exclude: str | None, threshold: fl
     return nxt
 
 
+def _prefetch(bucket: str, threshold: float, force_next: bool) -> None:
+    """잠금을 잡기 전에 이번 확인에 쓸 사용량을 미리 읽어 둔다(2분 파일 임시 저장에 남는다).
+
+    2026-11-26: ensure 가 잠금 안에서 계정마다 사용량을 조회해(한 번에 최대 10초, 재발급 뒤 한 번 더)
+    잠금을 90초 넘게 잡았고, 그동안 cc 와 봇이 60초 기다리다 오류로 끝났다. 미리 읽어 두면 잠금 안의
+    조회는 저장된 값(또는 직전 실패·429 쉬는 표시)으로 바로 끝난다. 평소처럼 지금 계정이 멀쩡하면 그
+    계정 하나만 읽는다(예전과 조회 수가 같다). 지금 계정이 기준에 걸릴 때만 나머지 계정까지 읽는다.
+    잠금 없이 상태를 읽기만 하므로 판단이 조금 낡아도 된다. 실제 판단은 잠금 안에서 다시 한다.
+    """
+    try:
+        state = st.load_state()
+        labels = stored_labels(bucket)
+        cur = slot_current(state, bucket)
+        wanted = slot_buckets(state, bucket)
+        if cur in labels and not force_next:
+            thr = 100.0 if (_slots(state).get(bucket) or {}).get("last_resort") == cur else threshold
+            u = _read_usage(bucket, cur)
+            if u and not any(usage_check.which_limit(u, threshold=thr, bucket=n) for n in wanted):
+                return
+        # 잠금 안에서 읽을 계정만 읽는다. 마지막 수단(10분)·되살리기(30분) 간격이 닫혀 있으면 막힌 계정은
+        # 안 읽는다(모두 바닥인 날 조회가 늘어 429 를 부른다. 시험 "빈손 직후엔 다른 계정을 다시 안 읽는다")
+        box = _slots(state).get(bucket) or {}
+        now = time.time()
+        wide = (now - float(box.get("last_resort_at") or 0) >= LAST_RESORT_GAP
+                or now - float(box.get("revive_at") or 0) >= 1800)
+        for l in labels:
+            if l == cur:
+                continue
+            if wide or not (st.is_blocked(state, label=l, now=now)
+                            or st.is_scoped_blocked(state, l, wanted, now)):
+                _read_usage(bucket, l)
+    except Exception as e:   # 미리 읽기는 덤이다. 실패해도 잠금 안에서 예전처럼 읽는다
+        log(f"자리 {bucket}: 미리 읽기 중 오류({type(e).__name__})")
+
+
 def ensure(bucket: str, threshold: float = 100.0, force_next: bool = False,
            reclaim: bool = False, window_bucket: str | None = None) -> tuple:
     """자리의 계정이 바닥났으면 갈아끼운다. (종료코드, 지금 계정). (style-guard:off, 자리=slot 코드 용어)
@@ -708,6 +743,7 @@ def ensure(bucket: str, threshold: float = 100.0, force_next: bool = False,
     switched = own_switched = own_dead = False
     entry_hit = None   # 들어올 때 앉아 있던 계정이 judge 칸에서 바닥났나(3 을 낼지는 이것만 본다)
     entry_full = None  # 같은 것이되 "어디서도 못 쓰는 칸" 거르기 전. 마지막 수단은 그 칸을 살리므로 이걸 본다
+    _prefetch(bucket, threshold, force_next)
     with st.with_lock():
         state = st.prune_blocked(st.load_state())
         wanted = slot_buckets(state, bucket)
