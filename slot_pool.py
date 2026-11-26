@@ -428,6 +428,25 @@ def _revive(state: dict, bucket: str, below: float, need=None) -> list:
 
 
 ENSURE_SWITCHED = 3
+# 곧 사라질 한도 먼저(2026-11-27 사용자 결정): 주간 초기화가 이 초 안에 오는 계정에 자리 칸이 남아 있으면,
+# 이 자리 창이 /model 로 고른 다른 칸(예: Opus 자리의 Fable 창)이 그 계정에서 바닥이어도 그쪽으로 옮긴다.
+# 그 창들은 초기화까지 그 칸을 못 쓴다. 초기화가 더 먼 계정 때문에는 창을 멈추지 않는다.
+EXPIRING_SOON = 12 * 3600
+TEND_RECLAIM_GAP = 900   # 창 지키기가 "초기화 이른 계정으로 되돌리기" 를 다시 보는 간격(초)
+
+
+def _held(state: dict, bucket: str, cur: str | None, now: float | None = None) -> bool:
+    """자리 계정이 '곧 사라질 한도 먼저' 로 앉힌 계정이고 그 초기화가 아직 안 지났나.
+
+    참인 동안은 자리 칸만 보고 이 계정을 지킨다. 다른 칸까지 보면 창 지키기가 3분 안에 도로 밀어낸다.
+    """
+    now = time.time() if now is None else now
+    box = _slots(state).get(bucket) or {}
+    try:
+        until = float(box.get("expiring_until") or 0)
+    except (TypeError, ValueError):
+        until = 0.0
+    return bool(cur) and box.get("expiring") == cur and until > now
 # 되돌릴 계정의 그 칸 사용량 상한. claude_pool.PREEMPT_PCT(97) 와 같아야 한다. 이보다 높은
 # 계정으로 되돌리면 창 지키기가 3분 안에 도로 밀어내 켤 때마다 왕복한다.
 RECLAIM_MAX_PCT = 97.0
@@ -557,8 +576,50 @@ def _reclaim(state: dict, bucket: str, cur: str, need=None) -> str | None:
         # 방금 읽은 초기화 시각으로 다시 견줘 본다(기록이 낡아 앞섰던 것일 수 있다)
         if st.priority_order(state, [cand, cur])[0] != cand:
             continue
-        if switch(state, bucket, cand, "주간 초기화가 이른 계정으로 되돌림(켜기 전)"):
+        if switch(state, bucket, cand, "주간 초기화가 이른 계정으로 되돌림"):
             return cand
+    return _reclaim_expiring(state, bucket, cur, need)
+
+
+def _reclaim_expiring(state: dict, bucket: str, cur: str, need) -> str | None:
+    """곧 사라질 한도 먼저: 채울 칸을 다 채우는 이른 계정이 없을 때, EXPIRING_SOON 안에 초기화되는
+    이른 계정에 자리 칸이 남아 있으면 자리 칸만 보고 옮긴다. 옮긴 라벨 또는 None.
+
+    2026-11-27 실사고: Opus 자리에 Fable 로 바꾼 창 2개가 섞여 있어, 주간 26% 가 남고 7시간 뒤
+    초기화되는 C(Fable 100%)가 후보에서 빠지고 Opus 창 3개까지 초기화가 가장 늦은 E 를 깎았다.
+    """
+    others = [n for n in need if n != bucket]
+    if not others or bucket not in need:
+        return None
+    now = time.time()
+    resets = state.get("weekly_reset") or {}
+    for cand in _earlier_than(state, bucket, cur, now, need=(bucket,)):
+        try:
+            r = float(resets.get(cand) or 0)
+        except (TypeError, ValueError):
+            continue
+        if not (now < r <= now + EXPIRING_SOON):
+            continue
+        u = _read_usage(bucket, cand)
+        if not u:
+            continue
+        st.note_weekly_reset(state, cand, u.get("weekly_reset"))
+        st.note_usage(state, cand, u)
+        kind = usage_check.which_limit(u, threshold=RECLAIM_MAX_PCT, bucket=bucket)
+        if kind:
+            _mark_exhausted(state, cand, bucket, kind, u)
+            continue
+        r = float(u.get("weekly_reset") or 0)   # 방금 읽은 시각으로 다시 본다
+        if not (now < r <= now + EXPIRING_SOON) or st.priority_order(state, [cand, cur])[0] != cand:
+            continue
+        lost = [n for n in others if usage_check.which_limit(u, threshold=RECLAIM_MAX_PCT, bucket=n)]
+        if not switch(state, bucket, cand, "곧 초기화되는 계정의 남은 한도 먼저"):
+            continue
+        box = _slots(state)[bucket]
+        box["expiring"], box["expiring_until"], box["expiring_lost"] = cand, r, lost
+        log(f"자리 {bucket}: '{cand}' 가 {time.strftime('%m/%d %H:%M', time.localtime(r))} 에 초기화되므로 남은 "
+            f"{bucket} 한도를 먼저 씁니다. 이 자리의 {', '.join(lost) or '다른'} 칸 창은 그때까지 그 모델을 못 씁니다")
+        return cand
     return None
 
 
@@ -704,7 +765,8 @@ def _prefetch(bucket: str, threshold: float, force_next: bool) -> None:
         if cur in labels and not force_next:
             thr = LAST_RESORT_HOLD if (_slots(state).get(bucket) or {}).get("last_resort") == cur else threshold
             u = _read_usage(bucket, cur)
-            if u and not any(usage_check.which_limit(u, threshold=thr, bucket=n) for n in wanted):
+            seen = (bucket,) if _held(state, bucket, cur) else wanted
+            if u and not any(usage_check.which_limit(u, threshold=thr, bucket=n) for n in seen):
                 return
         # 잠금 안에서 읽을 계정만 읽는다. 마지막 수단(10분)·되살리기(30분) 간격이 닫혀 있으면 막힌 계정은
         # 안 읽는다(모두 바닥인 날 조회가 늘어 429 를 부른다. 시험 "빈손 직후엔 다른 계정을 다시 안 읽는다")
@@ -778,6 +840,9 @@ def ensure(bucket: str, threshold: float = 100.0, force_next: bool = False,
                 # 단 100 까지 기다리면 그 계정으로 도는 창들이 먼저 한도 화면에 멈춘다(2026-11-26 A 주간 100%). 99 에서 옮긴다
                 thr = LAST_RESORT_HOLD if (_slots(state).get(bucket) or {}).get("last_resort") == cur else threshold
                 bad, read = _exhausted_kinds(state, cur, bucket, thr, wanted)
+                if _held(state, bucket, cur):
+                    # 곧 사라질 한도 먼저로 앉힌 계정이다. 다른 칸이 바닥인 건 알고 옮겼으니 자리 칸만 본다
+                    bad = {n: k for n, k in bad.items() if n == bucket}
                 # 저장본을 재발급했을 수 있다(401 뒤). 다시 읽기가 429 등으로 실패해도 갱신은 됐을 수 있으니
                 # 읽었는지와 상관없이 맞춘다(바뀐 게 없으면 아무것도 안 한다)
                 sync_creds(bucket, cur)
@@ -863,10 +928,14 @@ def ensure(bucket: str, threshold: float = 100.0, force_next: bool = False,
             log(f"자리 {bucket}: '{cur}' 의 {bucket} 칸이 바닥났지만 갈아탈 계정이 없다")
             return (ENSURE_SWITCHED if own_switched and judge != bucket else 2), cur
         if reclaim and not switched and cur:
-            need = _need(state, bucket, wanted)
+            _slots(state).setdefault(bucket, {})["reclaim_at"] = time.time()
+            # 지금 계정이 실제로 채워 주는 칸은 옮긴 뒤에도 채워져야 한다. 기록(97% 에서 적힘)만 보고 "어디서도
+            # 못 쓰는 칸" 으로 빼면, 마지막 수단으로 앉힌 98% 계정에서 그 칸이 100% 인 이른 계정으로 도로 끌려간다
+            need = tuple(n for n in wanted if n not in bad)
             got = _reclaim(state, bucket, cur, need) if need else None
             if got:
                 cur = got
+                _slots(state)[bucket]["reclaim_at"] = time.time()   # switch 가 자리 기록을 새로 써서 지워진다
         st.save_state(state)
     return (ENSURE_SWITCHED if own_switched else 0), cur
 
@@ -900,7 +969,10 @@ def tend(threshold: float) -> list:
         if not slot_claims(state, b):
             continue
         before = slot_current(state, b)
-        rc, cur = ensure(b, threshold=threshold)
+        # 되돌리기는 예전엔 새 창을 켤 때만 돌았다. 켜 둔 창만 있는 자리는 초기화가 늦은 계정에 눌러앉아
+        # 이른 계정의 남은 한도를 버렸다(2026-11-27). 조회가 늘지 않게 간격을 둔다
+        due = time.time() - float((_slots(state).get(b) or {}).get("reclaim_at") or 0) >= TEND_RECLAIM_GAP
+        rc, cur = ensure(b, threshold=threshold, reclaim=due)
         # 3 은 자리 칸이 바닥났을 때만이라, 다른 창의 칸 때문에 갈아탄 것은 계정이 바뀌었는지로 본다
         if rc == ENSURE_SWITCHED or (cur and cur != before):
             switched.append(b)
@@ -941,5 +1013,11 @@ def status_lines(state: dict) -> list:
             continue
         cur = slot_current(state, b)
         n = len(slot_claims(state, b))
-        out.append(f"  {b} 자리: 계정 {cur or '없음'} (저장본 {', '.join(labels)}, 창 {n}개)")
+        line = f"  {b} 자리: 계정 {cur or '없음'} (저장본 {', '.join(labels)}, 창 {n}개)"
+        if _held(state, b, cur):
+            box = _slots(state).get(b) or {}
+            when = time.strftime("%H:%M", time.localtime(float(box.get("expiring_until") or 0)))
+            lost = ", ".join(box.get("expiring_lost") or [])
+            line += f" · {when} 초기화 전에 남은 한도 먼저" + (f", {lost} 창은 그때까지 못 씀" if lost else "")
+        out.append(line)
     return out

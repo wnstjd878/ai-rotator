@@ -2793,7 +2793,7 @@ def main():
                      case_stale_scoped_block, case_stale_account_block,
                      case_push_fail_alert, case_tend_windows,
                      case_usage_cache_backoff, case_nudge_stalled,
-                     case_window_limit_from_screen, case_slot_pool, case_slot_fresh_switch,
+                     case_window_limit_from_screen, case_slot_pool, case_slot_expiring_first, case_slot_fresh_switch,
                      case_last_resort_shared, case_revive_clears_shared,
                      case_fresh_before_install, case_launch_probe,
                      case_env_token_inject, case_env_token_dead):
@@ -4582,6 +4582,123 @@ def case_slot_pool(tmp):
         os.environ["AIROTATOR_NO_SLOTS"] = "1"
         os.environ.pop("CLAUDE_CONFIG_DIR", None)
         claude_pool.release_session(7001)
+
+
+def case_slot_expiring_first(tmp):
+    """[58-2] 곧 사라질 한도 먼저 (2026-11-27).
+
+    Opus 자리에 Opus 창과 Fable 로 바꾼 창이 섞여 있다. C 는 6시간 뒤 초기화되고 Opus 가 남았지만 Fable 은 100% 다.
+    예전에는 Fable 창 때문에 C 가 후보에서 빠져 초기화가 가장 늦은 E 에 눌러앉았다.
+    """
+    print()
+    print("[58-2] 곧 사라질 한도 먼저: 섞인 자리도 초기화 이른 계정부터")
+    import slot_pool as sp
+    import usage_check as uc
+
+    tmp = Path(tmp)
+    setup(tmp, ["C", "D", "E"], "E")
+    os.environ.pop("AIROTATOR_NO_SLOTS", None)
+    if os.name != "nt":
+        os.environ["AIROTATOR_NO_SLOTS"] = "1"
+        return
+    real = (sp.POOL_ROOT, sp.STORE_ROOT, sp.CLAUDE_HOME, sp.LOG_FILE, uc.get_usage, uc.last_status,
+            claude_pool.usage_check, st._pid_alive, sp._has_window, sp._read_usage)
+    sp._has_window = lambda keys, procs=None: keys
+    sp.POOL_ROOT, sp.STORE_ROOT, sp.LOG_FILE = tmp / "pool", tmp / "creds" / "slots", tmp / "rotator.log"
+    sp.CLAUDE_HOME = tmp / "home"
+    (sp.CLAUDE_HOME / "projects").mkdir(parents=True)
+    (sp.CLAUDE_HOME / "settings.json").write_text('{"model":"opus"}', encoding="utf-8")
+    now = time.time()
+
+    def cred(label):
+        return {"claudeAiOauth": {"accessToken": "x", "refreshToken": f"rt-{label}",
+                                  "expiresAt": int((now + 3600) * 1000)}}
+
+    for l in ("C", "D", "E"):
+        sa._write_owner_only(sp.store_path("Opus", l), cred(l))
+    alive = {"7101", "7102"}
+    st._pid_alive = lambda pid: str(pid) in alive
+    table = {}
+    reads = []
+    sp._read_usage = lambda bucket, label: (reads.append(label), table.get(label))[1]
+    claude_pool.usage_check = uc
+
+    def use(weekly, fable, reset_h):
+        r = now + reset_h * 3600
+        return {"weekly_pct": weekly, "session_pct": None, "weekly_reset": r, "session_reset": None,
+                "scoped": {"Fable": {"pct": fable, "reset": r}}}
+
+    def cur():
+        return sp.slot_current(st.load_state(), "Opus")
+
+    def seat(label, **extra):
+        with st.with_lock():
+            s2 = st.load_state()
+            sp.switch(s2, "Opus", label, "시험")
+            s2["weekly_reset"] = {l: table[l]["weekly_reset"] for l in table}
+            s2["scoped_blocked"] = extra.get("scoped", {})
+            s2["blocked"] = {}
+            st.save_state(s2)
+
+    def claim(pid, model):
+        os.environ["CLAUDE_CONFIG_DIR"] = str(sp.slot_dir("Opus"))
+        claude_pool.claim_session(pid, model=model)
+        del os.environ["CLAUDE_CONFIG_DIR"]
+
+    try:
+        table.update({"C": use(74.0, 100.0, 6), "D": use(62.0, 98.0, 72), "E": use(61.0, 31.0, 100)})
+        fable_dead = {"C": {"Fable": now + 6 * 3600}, "D": {"Fable": now + 72 * 3600}}
+        seat("E", scoped=fable_dead)
+        claim(7101, "claude-opus-5-5")
+        claim(7102, "claude-fable-5-2")
+        check("섞인 자리의 채울 칸 = Opus, Fable", set(sp.slot_buckets(st.load_state(), "Opus")) == {"Opus", "Fable"},
+              sp.slot_buckets(st.load_state(), "Opus"))
+        # (1) 창 지키기(새 창을 안 켜도)가 6시간 뒤 초기화되는 C 로 옮긴다
+        switched = sp.tend(claude_pool.PREEMPT_PCT)
+        check("창 지키기가 곧 초기화되는 C 로 옮긴다", switched == ["Opus"] and cur() == "C", (switched, cur()))
+        check("상태 줄에 사유가 보인다", any("남은 한도 먼저" in l and "Fable" in l for l in sp.status_lines(st.load_state())),
+              sp.status_lines(st.load_state()))
+        # (2) 다음 회차: C 의 Fable 이 100% 여도 도로 밀어내지 않는다(왕복 없음)
+        again = sp.tend(claude_pool.PREEMPT_PCT)
+        check("다음 창 지키기는 C 그대로(왕복 없음)", again == [] and cur() == "C", (again, cur()))
+        rc, _ = sp.ensure("Opus", threshold=100.0, window_bucket="Fable")
+        check("Fable 창이 끝난 뒤 확인도 C 그대로, 되켜지 않음(0)", rc == 0 and cur() == "C", (rc, cur()))
+        # (3) C 의 주간이 97% 에 닿으면 창들이 다 쓸 수 있는 E 로 간다(Fable 이 바닥인 D 가 아니라)
+        table["C"] = use(98.0, 100.0, 6)
+        switched = sp.tend(claude_pool.PREEMPT_PCT)
+        check("C 주간 98% 면 E 로(D 는 Fable 바닥)", switched == ["Opus"] and cur() == "E", (switched, cur()))
+        check("붙들기 표시가 지워진다", not sp._held(st.load_state(), "Opus", "E"))
+        # (4) 초기화가 12시간보다 먼 계정(D, 72시간) 때문에는 Fable 창을 멈추지 않는다
+        table["C"] = use(100.0, 100.0, 6)
+        with st.with_lock():
+            s2 = st.load_state()
+            s2["slots"]["Opus"]["reclaim_at"] = 0
+            st.save_state(s2)
+        switched = sp.tend(claude_pool.PREEMPT_PCT)
+        check("초기화가 먼 D 로는 안 옮긴다", cur() == "E", (switched, cur()))
+        # (5) 되돌리기는 15분 간격: 방금 봤으면 다른 계정을 다시 읽지 않는다
+        reads.clear()
+        sp.tend(claude_pool.PREEMPT_PCT)
+        check("간격 안에는 지금 계정만 읽는다", set(reads) <= {"E"}, reads)
+        # (6) 섞이지 않은 자리(Opus 창만)는 예전 되돌리기 그대로: 이른 D 로
+        alive.discard("7102")
+        table["D"] = use(62.0, 98.0, 72)
+        with st.with_lock():
+            s2 = st.load_state()
+            s2["slots"]["Opus"]["reclaim_at"] = 0
+            s2["scoped_blocked"] = {"D": {"Fable": now + 72 * 3600}}
+            s2["blocked"] = {"C": now + 6 * 3600}
+            st.save_state(s2)
+        switched = sp.tend(claude_pool.PREEMPT_PCT)
+        check("Opus 창만 있으면 초기화 이른 D 로 되돌린다", cur() == "D", (switched, cur()))
+        check("그때는 붙들기 표시가 없다", not sp._held(st.load_state(), "Opus", "D"))
+    finally:
+        (sp.POOL_ROOT, sp.STORE_ROOT, sp.CLAUDE_HOME, sp.LOG_FILE, uc.get_usage, uc.last_status,
+         claude_pool.usage_check, st._pid_alive, sp._has_window, sp._read_usage) = real
+        os.environ["AIROTATOR_NO_SLOTS"] = "1"
+        os.environ.pop("CLAUDE_CONFIG_DIR", None)
+        claude_pool.release_session(7101)
+        claude_pool.release_session(7102)
 
 
 def case_slot_fresh_switch(tmp):
