@@ -607,6 +607,9 @@ def _hit_full_now(state: dict, bucket: str, label: str, names) -> bool:
     return any(seen_full(state, label, n) for n in names)
 
 
+LAST_RESORT_HOLD = 99.0  # 마지막 수단으로 앉힌 계정을 옮기는 기준(%). 97 이면 왕복, 100 이면 창이 먼저 멈춘다
+
+
 def _last_resort(state: dict, bucket: str, cur: str, need=None, sort_by: str | None = None) -> str | None:
     """지금 계정이 그 칸에서 100% 인데 97% 기준으로는 갈 곳이 없을 때: 100% 미만인 계정 중 가장 여유 있는 곳.
 
@@ -639,7 +642,11 @@ def _last_resort(state: dict, bucket: str, cur: str, need=None, sort_by: str | N
         pct = usage_check.scoped_pct(u, hit_name)
         if pct is None and sort_by:
             continue   # 살리려는 칸의 사용률이 응답에 없으면 남았는지 모른다(코덱스 검수 2026-10-28)
-        cands.append((pct if pct is not None else 0.0, l))
+        # 주간·5시간 사용률도 같이 본다. 모델 칸만 보면 주간 99% 인 계정을 "가장 여유 있다" 며 고른다
+        # (2026-11-26 실사고: Opus 자리를 주간 99% B 로 옮겨 곧바로 주간 한도로 멈췄고, 주간 40% E 는 뒤로 밀렸다).
+        worst = max([pct if pct is not None else 0.0]
+                    + [float(v) for v in (u.get("weekly_pct"), u.get("session_pct")) if v is not None])
+        cands.append((worst, l))
     if not cands:
         box["last_resort_at"] = time.time()
         return None
@@ -695,7 +702,7 @@ def _prefetch(bucket: str, threshold: float, force_next: bool) -> None:
         cur = slot_current(state, bucket)
         wanted = slot_buckets(state, bucket)
         if cur in labels and not force_next:
-            thr = 100.0 if (_slots(state).get(bucket) or {}).get("last_resort") == cur else threshold
+            thr = LAST_RESORT_HOLD if (_slots(state).get(bucket) or {}).get("last_resort") == cur else threshold
             u = _read_usage(bucket, cur)
             if u and not any(usage_check.which_limit(u, threshold=thr, bucket=n) for n in wanted):
                 return
@@ -768,7 +775,8 @@ def ensure(bucket: str, threshold: float = 100.0, force_next: bool = False,
                 force_next = False
             else:
                 # 마지막 수단으로 앉힌 계정은 100% 가 돼야 옮긴다(_last_resort 의 표시). 97% 로 재면 왕복한다
-                thr = 100.0 if (_slots(state).get(bucket) or {}).get("last_resort") == cur else threshold
+                # 단 100 까지 기다리면 그 계정으로 도는 창들이 먼저 한도 화면에 멈춘다(2026-11-26 A 주간 100%). 99 에서 옮긴다
+                thr = LAST_RESORT_HOLD if (_slots(state).get(bucket) or {}).get("last_resort") == cur else threshold
                 bad, read = _exhausted_kinds(state, cur, bucket, thr, wanted)
                 # 저장본을 재발급했을 수 있다(401 뒤). 다시 읽기가 429 등으로 실패해도 갱신은 됐을 수 있으니
                 # 읽었는지와 상관없이 맞춘다(바뀐 게 없으면 아무것도 안 한다)

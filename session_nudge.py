@@ -67,7 +67,12 @@ MODEL_RE = re.compile(r"\|\s*((?:Fable|Opus|Sonnet|Haiku)[^|]*?)\s*\|")
 # esc or type to cancel" 을 붙이고 그 계정의 재설정 시각까지 기다린다. 새 답변이 아니라 대기 표시다 —
 # 이걸 답변으로 보면 계정을 갈아끼워도 그 창은 최대 5시간을 헛기다린다(실측: 두 창이 이 상태로 남음).
 # 글자를 넣으면 대기가 취소되고 그 줄이 보내지므로 이어가기 대상이다.
-NOISE_BULLET = re.compile(r"^●\s*(Ran \d+ .*hook|Remote Control|Update installed|Usage limit reached)", re.I)
+# 2026-11-26 추가: 배경 작업자가 같은 한도로 죽으면 "● Agent "..." failed: ... hit your weekly limit" 이 붙는다.
+# 새 답변이 아니라 같은 한도의 알림이라 이걸 답변으로 보면 창을 멈춤으로 못 본다(lune-seo2 창이 그대로 남음).
+NOISE_BULLET = re.compile(r"^●\s*(Ran \d+ .*hook|Remote Control|Update installed|Usage limit reached|Agent \".*\" failed:.*(API error|limit))", re.I)
+# 2026-11-26: 새 판 claude 는 한도 뒤에 "What do you want to do? 1. Stop and wait for limit to reset ..." 고르기
+# 창을 띄운다. 이 창이 떠 있으면 입력 칸이 없어 멈춤으로 못 봤다. Esc(취소)로 닫은 뒤 이어가기를 넣는다.
+LIMIT_MENU_RE = re.compile(r"Stop and wait for limit to reset|Switch to usage credits", re.I)
 
 
 # ── 화면 판정(순수 함수, 시험 대상) ─────────────────────────────────────────────
@@ -91,6 +96,23 @@ def parse_screen(lines: list) -> dict:
     """창 화면 글자 → {stalled, busy, input_empty, model, limit, limit_bucket, sig}."""
     res = {"stalled": False, "busy": False, "input_empty": False, "model": None,
            "limit": "", "limit_bucket": None, "sig": ""}
+    tail_txt = [str(l) for l in lines[-25:]]
+    if any(LIMIT_MENU_RE.search(l) for l in tail_txt) and any("What do you want to do" in l for l in tail_txt):
+        # 한도 고르기 창이 떠 있다. 그 위 대화에서 한도 문구를 찾는다(입력 칸은 창을 닫으면 빈 채로 돌아온다)
+        for l in lines:
+            m = LIMIT_LINE_RE.match(str(l))
+            if m:
+                res["limit"] = m.group(1)
+        if res["limit"]:
+            b = LIMIT_BUCKET_RE.search(res["limit"])
+            res["limit_bucket"] = b.group(1) if b else None
+            res["sig"] = hashlib.sha1(_squash(res["limit"]).encode("utf-8")).hexdigest()[:16]
+            res.update(stalled=True, input_empty=True, limit_menu=True)
+            for l in lines:
+                m = MODEL_RE.search(str(l))
+                if m:
+                    res["model"] = m.group(1)
+        return res
     parts = _split_screen(lines)
     if parts is None:
         return res
@@ -343,8 +365,17 @@ def _helper_main(argv) -> int:
         else:
             try:
                 scr = parse_screen(_console_lines(k))   # 넣기 직전에 한 번 더 본다
-                if not (scr["stalled"] and scr["input_empty"]):
-                    res = {"ok": False, "why": "그 사이 상태가 바뀜"}
+                if scr.get("limit_menu"):
+                    # 한도 고르기 창을 Esc(취소)로 닫는다. 1번(기다리기)·3번(유료 사용량)을 고르지 않는다
+                    h = k.CreateFileW("CONIN$", 0xC0000000, 3, None, 3, 0, None)
+                    try:
+                        _put(k, h, "", vk=0x1B)
+                    finally:
+                        k.CloseHandle(h)
+                    time.sleep(1.5)
+                    scr = parse_screen(_console_lines(k))
+                if scr.get("limit_menu") or not (scr["stalled"] and scr["input_empty"]):
+                    res = {"ok": False, "why": "한도 고르기 창이 안 닫힘" if scr.get("limit_menu") else "그 사이 상태가 바뀜"}
                 else:
                     res = _console_type(k, NUDGE_LINE)
             finally:
