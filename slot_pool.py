@@ -303,7 +303,8 @@ def win_slot(d) -> str | None:
 
 
 WIN_LABEL_FILE = ".label"   # 그 창이 지금 쥔 계정(자격 파일과 대조해 맞을 때만 믿는다)
-WIN_KEPT_FILE = ".kept"     # "자리 계정이 아닌 제 계정을 붙들었다" 기록(같은 줄을 반복해서 안 남기려고)
+WIN_KEPT_FILE = ".kept"
+WIN_MOVED_FILE = ".moved"   # 마지막으로 다른 계정으로 옮긴 기록 {from, to, at}     # "자리 계정이 아닌 제 계정을 붙들었다" 기록(같은 줄을 반복해서 안 남기려고)
 KEEP_MAX_PCT = 97.0         # 창 계정의 그 모델 칸이 이 % 이상으로 읽혔으면 안 붙든다(창 지키기 PREEMPT 와 같게)
 KEEP_SEEN_FRESH = 1800      # 이보다 오래된 읽은 값은 "넘었다" 근거로 안 쓴다(낡은 값으로 창을 밀지 않는다)
 
@@ -552,6 +553,11 @@ def sync_window(state: dict, pid, slot: str | None = None, model: str | None = N
         _note_label(d, cur)
         _clear_kept(d)
         if held and held != cur:
+            # 옮긴 직후 이어가기가 처음 보는 한도 화면은 옮기기 전 계정의 거절이다. 새 계정 몫으로 적지 않게 남긴다
+            try:
+                _write_atomic(d / WIN_MOVED_FILE, json.dumps({"from": held, "to": cur, "at": time.time()}))
+            except OSError:
+                pass
             log(f"창 {pid}: 쥔 계정 '{held}' 로 {model} 을 못 써서 {slot} 자리 계정 '{cur}' 로 옮긴다"
                 + (" (새로 켜거나 한도로 끝나 붙들지 않음)" if force else ""))
     except OSError as e:
@@ -632,8 +638,9 @@ def window_accounts(state: dict) -> list:
     return out
 
 
-def window_exhausted(label: str, bucket: str, threshold: float = 100.0) -> bool:
-    """창이 쥔 계정 `label` 의 `bucket` 칸이 지금 바닥인가(실제로 읽는다). 못 읽으면 기록(seen_full·막힘)으로."""
+def window_exhausted(label: str, bucket: str, threshold: float = 100.0, on_unread: bool = False) -> bool:
+    """창이 쥔 계정 `label` 의 `bucket` 칸이 지금 바닥인가(실제로 읽는다). 못 읽으면 기록(seen_full·막힘)으로,
+    기록에도 없으면 `on_unread`. 이어가기는 True(모르면 안 넣는다, slot: 경로와 같은 규칙)로 부른다."""
     if usage_check is None or not label or not bucket:
         return False
     b = bucket if label in stored_labels(bucket) else next((x for x in BUCKETS if label in stored_labels(x)), None)
@@ -641,8 +648,8 @@ def window_exhausted(label: str, bucket: str, threshold: float = 100.0) -> bool:
     with st.with_lock():
         state = st.load_state()
         if not u:
-            return (st.is_blocked(state, label=label) or st.is_scoped_blocked(state, label, bucket)
-                    or seen_full(state, label, bucket))
+            return bool(st.is_blocked(state, label=label) or st.is_scoped_blocked(state, label, bucket)
+                        or seen_full(state, label, bucket) or on_unread)
         st.note_weekly_reset(state, label, u.get("weekly_reset"))
         st.note_usage(state, label, u)
         kind = usage_check.which_limit(u, threshold=threshold, bucket=bucket)
@@ -650,6 +657,32 @@ def window_exhausted(label: str, bucket: str, threshold: float = 100.0) -> bool:
             _mark_exhausted(state, label, bucket, kind, u)
         st.save_state(state)
     return bool(kind)
+
+
+def mark_ended(label: str, bucket: str) -> bool:
+    """창이 `label` 계정으로 `bucket` 한도에 끝났다(cc 의 --slot-next). 같은 계정을 쥔 다른 창도 옮겨지게 기록한다.
+
+    실제로 읽어 멀쩡하면 적지 않는다(끝났다는 판단이 틀릴 때가 있다: 2026-11-30 02:49 B 는 실제로 멀쩡했다).
+    못 읽으면(바닥난 계정은 조회가 자주 거절된다) 창의 판단을 믿고 적는다. 초기화 시각을 모르면 쉬는 시간
+    (limit_detect.DEFAULT_COOLDOWN)만큼만 막고, 그 사이 실제로 열리면 _revive 가 푼다. 적었으면 True.
+    """
+    if not label or not bucket:
+        return False
+    if not window_exhausted(label, bucket, on_unread=True):
+        return False
+    with st.with_lock():
+        state = st.load_state()
+        if not (st.is_blocked(state, label=label) or st.is_scoped_blocked(state, label, bucket)):
+            r = (state.get("weekly_reset") or {}).get(label)
+            try:
+                until = float(r) if r and float(r) > time.time() else time.time() + limit_detect.DEFAULT_COOLDOWN
+            except (TypeError, ValueError):
+                until = time.time() + limit_detect.DEFAULT_COOLDOWN
+            st.mark_scoped_blocked(state, label, bucket, until)
+            log(f"'{label}' 의 {bucket} 칸: 창이 한도로 끝났고 사용량을 못 읽어 막힘으로 적는다(같은 계정 창도 옮긴다)")
+        sync_windows(state)
+        st.save_state(state)
+    return True
 
 
 def _check_window_accounts(threshold: float) -> list:

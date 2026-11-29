@@ -4954,6 +4954,66 @@ def case_window_keeps_account(tmp):
               claude_pool._account_for_where_at(s8, f"acct:B:{now:.0f}", now - 60) is None)
         check("쥔 뒤의 거절이면 그 계정 몫", claude_pool._account_for_where_at(s8, f"acct:B:{now - 120:.0f}", now) == "B")
 
+        # ── (10) 검수 지적 3건 ────────────────────────────────────────────────────────────────────────
+        # (10-1) 한도를 맞은 창을 창 지키기가 옮긴 직후 이어가기가 처음 본 거절은 새 계정 몫이 아니다
+        for l in labels:
+            usage[l] = u(30, 10, now + 5 * 86400)
+        with st.with_lock():
+            s10 = st.load_state()
+            s10["scoped_blocked"], s10["blocked"] = {}, {}
+            sp.switch(s10, "Fable", "E", "시험")
+            st.save_state(s10)
+        for pid in (8111, 8112):
+            alive.add(str(pid)); starts[str(pid)] = 300.0 + pid
+            sp.prepare_window(pid, "Fable", reclaim=False)
+            claim(pid, "claude-fable-5-2", launch=True)
+        with st.with_lock():
+            s10 = st.load_state()
+            sp.switch(s10, "Fable", "D", "시험")   # 자리만 D 로. 두 창은 E 를 붙든다
+            sp.sync_windows(s10)
+            st.save_state(s10)
+        check("두 창은 E 를 붙든다", holds(8111) == "E" and holds(8112) == "E", (holds(8111), holds(8112)))
+        usage["E"] = u(30, 100, now + 5 * 86400)   # E 의 Fable 이 바닥
+        sp.tend(claude_pool.PREEMPT_PCT)
+        cf = sp.slot_current(st.load_state(), "Fable")
+        check("창 지키기가 E 바닥을 읽고 두 창을 지금 자리 계정으로 옮긴다", cf != "E" and holds(8111) == cf and holds(8112) == cf,
+              (cf, holds(8111), holds(8112)))
+        where = sn._window_account("8111")
+        check("옮겨 온 창의 위치에 옮긴 표시가 붙는다", where and where.endswith(":moved") and where.startswith(f"acct:{cf}:"), where)
+        check("옮긴 직후 처음 본 거절은 새 계정 몫으로 안 돌린다",
+              claude_pool._account_for_where_at(st.load_state(), where, time.time() + 5) is None)
+        claude_pool._record_window_limit(where, "Fable", time.time() + 5)
+        check("그래서 멀쩡한 새 계정의 Fable 은 안 막힌다", not st.is_scoped_blocked(st.load_state(), cf, "Fable"))
+        check("옮긴 지 10분이 지난 거절은 새 계정 몫", claude_pool._account_for_where_at(
+            st.load_state(), where, float(where.split(":")[2]) + claude_pool.WINDOW_MOVE_GRACE + 1) == cf)
+        # (10-2) 한도로 끝난 창의 계정(자리 계정 D)을 못 읽어도 같은 계정을 쥔 다른 창까지 옮긴다
+        usage[cf] = None
+        rc = cli("--slot-next", "--window", 8111, "--model", "fable")
+        nf = sp.slot_current(st.load_state(), "Fable")
+        check("한도로 끝난 창은 다음 계정으로", rc == claude_pool.ENSURE_SWITCHED and nf != cf and holds(8111) == nf,
+              (rc, nf, holds(8111)))
+        check("못 읽은 끝난 계정의 Fable 은 막힘으로 적힌다", st.is_scoped_blocked(st.load_state(), cf, "Fable"))
+        check("같은 계정을 쥔 다른 창(8112)도 같이 옮겨진다", holds(8112) == nf, (cf, nf, holds(8112)))
+        # 실제로 읽어 멀쩡하면 적지 않는다(끝났다는 판단이 틀린 경우)
+        usage[cf] = u(30, 10, now + 5 * 86400)
+        with st.with_lock():
+            s10 = st.load_state()
+            st.clear_scoped_bucket(s10, cf, "Fable")
+            st.save_state(s10)
+        check("읽어서 멀쩡하면 막지 않는다", sp.mark_ended(cf, "Fable") is False
+              and not st.is_scoped_blocked(st.load_state(), cf, "Fable"))
+        # (10-3) 이어가기: 창 계정 사용량을 못 읽고 기록도 없으면 넣지 않는다
+        usage["A"] = None
+        with st.with_lock():
+            s10 = st.load_state()
+            s10["usage_seen"] = {}
+            s10["scoped_blocked"], s10["blocked"] = {}, {}
+            st.save_state(s10)
+        check("못 읽으면 쓸 수 있다고 보지 않는다(이어가기 안 넣음)",
+              not claude_pool._usable_now("Fable 5.2", f"acct:A:{int(now)}"))
+        check("창이 끝났을 때 확인은 못 읽어도 한도로 안 본다", sp.window_exhausted("A", "Fable") is False)
+        usage["A"] = u(30, 10, now + 5 * 86400)
+
         # ── (9) 상태줄·사용량 조회가 창이 쥔 계정을 본다 ───────────────────────────────────────────────
         import importlib.util
         fake_home = tmp / "fakehome"
@@ -4985,7 +5045,7 @@ def case_window_keeps_account(tmp):
          claude_pool._spawn_slot_ensure) = real
         os.environ["AIROTATOR_NO_SLOTS"] = "1"
         os.environ.pop("CLAUDE_CONFIG_DIR", None)
-        for k in ("8101", "8102", "8103", "8104", "8105", "8106"):
+        for k in ("8101", "8102", "8103", "8104", "8105", "8106", "8111", "8112"):
             claude_pool.release_session(k)
 
 

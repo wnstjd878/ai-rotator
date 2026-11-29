@@ -984,7 +984,7 @@ def _usable_now(model, where: str | None = None) -> bool:
     if where and where.startswith("acct:"):
         # 창 전용 폴더의 창이 실제로 쥔 계정(2026-11-30). 그 계정의 그 모델 칸을 실제로 읽어 본다
         label = where.split(":")[1]
-        return bool(label) and not slot_pool.window_exhausted(label, bucket, threshold=NUDGE_PCT)
+        return bool(label) and not slot_pool.window_exhausted(label, bucket, threshold=NUDGE_PCT, on_unread=True)
     if where and where.startswith("slot:"):
         return bool(slot_pool.usable_now(where[len("slot:"):], NUDGE_PCT, model_bucket=bucket))
     if where != "shared":
@@ -1005,6 +1005,9 @@ def _usable_now(model, where: str | None = None) -> bool:
                                    bucket=usage_check.bucket_for_model(model)) is None
 
 
+WINDOW_MOVE_GRACE = 600   # 창을 다른 계정으로 옮긴 뒤 이만큼(초) 안에 처음 본 한도 화면은 새 계정 몫으로 안 적는다
+
+
 def _account_for_where_at(state: dict, where: str | None, at: float) -> str | None:
     """그 자격(공용/자리)이 `at` 시각에 쓰던 계정. 교체 기록으로 되짚는다. 모르면 None.
 
@@ -1020,6 +1023,12 @@ def _account_for_where_at(state: dict, where: str | None, at: float) -> str | No
             since = float(parts[2]) if len(parts) > 2 else 0.0
         except ValueError:
             since = 0.0
+        moved = len(parts) > 3 and parts[3] == "moved"
+        if moved and at - since < WINDOW_MOVE_GRACE:
+            # 다른 계정에서 막 옮겨 온 창이다. 이어가기가 그 뒤에 처음 본 한도 화면은 옮기기 전 계정의 거절이고,
+            # 그 계정은 옮길 때 이미 막혀 있다. 새 계정 몫으로 적으면 멀쩡한 자리 계정이 막혀 그 계정을 쓰던
+            # 창들이 통째로 끌려간다(2026-11-30 검수 재현: E Fable 10% 가 5일 막힘)
+            return None
         return parts[1] if len(parts) > 1 and parts[1] and since <= at else None
     if where == "shared" or where is None:
         kinds = ("switched",)
@@ -2781,6 +2790,15 @@ def main():
                 return 0
             # 어느 창이 한도로 끝나 자리를 넘겼는지 남긴다(2026-11-30 02:49 B→A→B 왕복의 출처를 못 찾았다)
             log(f"창 {win_pid or '번호 모름'}: 한도로 끝나 되켬({bucket} 칸, 쥔 계정 {held or '자리 계정'})")
+            # 끝난 창이 쥐던 계정을 실제로 읽어 바닥이면 기록한다. 그래야 같은 계정을 쥔 다른 창도 다음 맞추기에서
+            # 같이 옮겨진다(기록이 없으면 붙들기 판단이 "쓸 수 있음" 이라 그 창들은 같은 한도를 한 번 더 맞는다).
+            # 못 읽으면 적지 않는다(한도로 끝났다는 판단이 틀릴 때가 있다: 02:49 B 는 실제로 멀쩡했다)
+            try:
+                ended = held or slot_pool.slot_current(st.load_state(), bucket)
+                if ended:
+                    slot_pool.mark_ended(ended, bucket)
+            except Exception as e:
+                log(f"창 {win_pid}: 끝난 계정 확인 중 오류({type(e).__name__})")
             if held:
                 rc, cur = slot_pool.ensure(bucket, threshold=100.0)   # 자리 계정은 그대로 두고 확인만
                 rc = ENSURE_SWITCHED if cur else rc

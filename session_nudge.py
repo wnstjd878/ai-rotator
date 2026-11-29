@@ -467,7 +467,15 @@ def _window_account(key) -> str | None:
             since = (d / sp.WIN_LABEL_FILE).stat().st_mtime
         except OSError:
             since = 0.0
-        return f"acct:{label}:{since:.0f}"
+        moved = ""
+        try:
+            mv = json.loads((d / sp.WIN_MOVED_FILE).read_text(encoding="utf-8"))
+            if mv.get("to") == label:
+                since, moved = float(mv.get("at") or since), ":moved"
+        except (OSError, ValueError, AttributeError):
+            pass
+        # 내림으로 적는다(반올림하면 쥔 시각이 최대 0.5초 늦어져 그 사이 거절이 누구 몫도 아니게 된다)
+        return f"acct:{label}:{int(since)}{moved}"
     except Exception:
         return None
 
