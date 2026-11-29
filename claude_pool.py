@@ -2779,6 +2779,8 @@ def main():
         if argv[0] == "--slot-next":
             if not (bucket and slot_pool.enabled() and slot_pool.stored_labels(bucket)):
                 return 0
+            # 어느 창이 한도로 끝나 자리를 넘겼는지 남긴다(2026-11-30 02:49 B→A→B 왕복의 출처를 못 찾았다)
+            log(f"창 {win_pid or '번호 모름'}: 한도로 끝나 되켬({bucket} 칸, 쥔 계정 {held or '자리 계정'})")
             if held:
                 rc, cur = slot_pool.ensure(bucket, threshold=100.0)   # 자리 계정은 그대로 두고 확인만
                 rc = ENSURE_SWITCHED if cur else rc
