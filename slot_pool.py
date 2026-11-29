@@ -35,7 +35,16 @@
       예전 방식(자리 폴더를 같이 쓰는 창)은 그 창이 닫힐 때까지 그대로 돈다. 끄기: creds/.no-window-dirs.
 곧 사라질 한도 먼저(2026-11-27): 예전 방식 창이 섞인 자리에서만 쓰인다(EXPIRING_SOON, _reclaim_expiring).
       되돌리기는 창 지키기에서도 15분마다 돈다(TEND_RECLAIM_GAP).
-마지막 점검: 2026-11-27
+창은 제 계정을 붙든다(2026-11-30 사고 뒤 근원 수정): 대화 중인 창의 로그인을 다른 계정으로 바꾸면
+      (1) 계정마다 조직이 달라 "Claude can't use thinking from another organization" 이 뜨고 대화를 처음부터
+      다시 읽어 느려지고 비싸지며 (2) 한도로 기다리던 창의 "자동으로 이어가기" 가 "your login changed" 로
+      취소되고 (3) 바꾸는 순간 나가던 요청이 다른 모델 칸이 바닥난 계정으로 가 한도에 걸린다(01:47 창 80568:
+      Fable 로 일하던 창이 12초 동안 Opus 로 잡혀 D 로 바뀌었고, 그 사이 Fable 요청이 D(Fable 0%)로 나갔다).
+      그래서 창의 로그인은 **그 창의 지금 계정이 지금 모델을 못 쓸 때만** 바꾼다. 창 계정은 .label 에 적고
+      (win_label), 모델을 바꾸거나(claim) 자리 계정이 바뀌어도(sync_windows) 기록상 쓸 수 있으면 그대로 둔다
+      (window_can_keep). 자리 계정과 다른 계정을 쥔 창은 창 지키기가 그 계정 사용량을 따로 읽어(_check_window_accounts)
+      97% 에서 옮긴다. 자리 계정 고르기(되돌리기·곧 사라질 한도 먼저)는 새로 켜는 창부터 따른다.
+마지막 점검: 2026-11-30
 """
 
 from __future__ import annotations
@@ -293,6 +302,84 @@ def win_slot(d) -> str | None:
     return name if name in BUCKETS else None
 
 
+WIN_LABEL_FILE = ".label"   # 그 창이 지금 쥔 계정(자격 파일과 대조해 맞을 때만 믿는다)
+WIN_KEPT_FILE = ".kept"     # "자리 계정이 아닌 제 계정을 붙들었다" 기록(같은 줄을 반복해서 안 남기려고)
+KEEP_MAX_PCT = 97.0         # 창 계정의 그 모델 칸이 이 % 이상으로 읽혔으면 안 붙든다(창 지키기 PREEMPT 와 같게)
+KEEP_SEEN_FRESH = 1800      # 이보다 오래된 읽은 값은 "넘었다" 근거로 안 쓴다(낡은 값으로 창을 밀지 않는다)
+
+
+def _label_by_fingerprint(obj) -> str | None:
+    """자격 → 그 자격의 계정 라벨(어느 자리 저장본이든 같은 재발급 열쇠면 같은 계정). 모르면 None."""
+    fp = sa._obj_fingerprint(obj) if obj else None
+    if not fp:
+        return None
+    for b in BUCKETS:
+        for l in stored_labels(b):
+            if sa._obj_fingerprint(_load(store_path(b, l))) == fp:
+                return l
+    return None
+
+
+def win_label(d) -> str | None:
+    """그 창 폴더가 지금 쥔 계정. .label 이 자격과 맞으면 그것, 아니면 자격으로 찾는다. 모르면 None."""
+    d = Path(d)
+    mine = _load(d / CRED_NAME)
+    if not isinstance(mine, dict):
+        return None
+    try:
+        name = (d / WIN_LABEL_FILE).read_text(encoding="utf-8").strip()
+    except OSError:
+        name = ""
+    fp = sa._obj_fingerprint(mine)
+    if name and fp:
+        for b in BUCKETS:
+            if sa._obj_fingerprint(_load(store_path(b, name))) == fp:
+                return name
+    return _label_by_fingerprint(mine)
+
+
+def window_can_keep(state: dict, label: str | None, bucket: str | None, now: float | None = None) -> bool:
+    """창이 쥔 계정 `label` 로 모델 칸 `bucket` 을 계속 써도 되나. 기록만 본다(조회 없음, 상태줄 경로라서).
+
+    막힘 기록(계정·그 칸), 초기화 전 100% 기록(seen_full), 최근(KEEP_SEEN_FRESH) 읽은 값이 KEEP_MAX_PCT
+    이상이면 안 된다. 기록이 없거나 낡았으면 붙든다. 틀렸으면 창 지키기가 3분 안에 실제 값을 읽어 옮긴다
+    (_check_window_accounts). 반대로 낡은 값으로 밀면 멀쩡한 창의 대화가 끊긴다.
+    """
+    if not label or bucket not in BUCKETS:
+        return False
+    now = time.time() if now is None else now
+    if label not in stored_labels(bucket) and not any(label in stored_labels(b) for b in BUCKETS):
+        return False   # 저장본에서 빠진(죽은·은퇴한) 계정
+    if st.is_blocked(state, label=label, now=now) or st.is_scoped_blocked(state, label, bucket, now):
+        return False
+    if seen_full(state, label, bucket, now):
+        return False
+    ent = (state.get("usage_seen") or {}).get(label) or {}
+    try:
+        fresh = now - float(ent.get("at") or 0) <= KEEP_SEEN_FRESH
+    except (TypeError, ValueError):
+        fresh = False
+    if fresh and usage_check is not None:
+        u = {"weekly_pct": ent.get("weekly_pct"), "session_pct": ent.get("session_pct"),
+             "scoped": ent.get("scoped") or {}}
+        # 초기화 시각이 지난 값은 이미 다시 찼다
+        for k, r in (("weekly_pct", "weekly_reset"), ("session_pct", "session_reset")):
+            try:
+                if ent.get(r) and float(ent[r]) <= now:
+                    u[k] = None
+            except (TypeError, ValueError):
+                pass
+        row = (u["scoped"] or {}).get(bucket) or {}
+        try:
+            if row.get("reset") and float(row["reset"]) <= now:
+                u["scoped"] = {k: v for k, v in u["scoped"].items() if k != bucket}
+        except (TypeError, ValueError):
+            pass
+        if usage_check.which_limit(u, threshold=KEEP_MAX_PCT, bucket=bucket):
+            return False
+    return True
+
+
 def _win_owner_alive(d: Path) -> bool:
     """그 창 폴더를 만든 셸이 아직 살아 있나. 번호가 다른 프로세스에 재사용됐으면 거짓.
 
@@ -410,11 +497,15 @@ def _fill_win_dir(d: Path, seed: Path) -> None:
             pass
 
 
-def sync_window(state: dict, pid, slot: str | None = None) -> str | None:
-    """창 폴더의 자격을 그 창이 앉은 자리의 지금 계정 것으로 맞춘다. 바꿨으면 그 계정 라벨.
+def sync_window(state: dict, pid, slot: str | None = None, model: str | None = None,
+                force: bool = False) -> str | None:
+    """창 폴더의 자격을 맞춘다. 바꿨으면 새 계정 라벨, 그대로면 None.
 
-    `slot` 을 주면 그 자리로 옮긴다(창 안에서 /model 을 바꿨을 때). 자리 계정이 아직 없거나 자격이
-    1년 토큰이 아니면 그대로 둔다(다음 창 지키기가 자리를 앉힌 뒤 다시 맞춘다).
+    `slot` 을 주면 그 자리로 옮긴다(창 안에서 /model 을 바꿨을 때). `model` 은 그 창의 지금 모델 칸
+    (안 주면 자리 칸). **창이 쥔 계정으로 그 모델을 계속 쓸 수 있으면 자격은 그대로 둔다**
+    (window_can_keep, 2026-11-30 근원 수정). 자리 계정이 아직 없거나 자격이 1년 토큰이 아니면 그대로
+    둔다(다음 창 지키기가 자리를 앉힌 뒤 다시 맞춘다). `force` 는 창이 쥔 계정이 그 모델 한도로 끝났다는
+    것을 이미 안 경우(--slot-next)다. 그때는 붙들지 않고 자리 계정으로 옮긴다.
     """
     try:
         d = _win_path(pid)
@@ -426,6 +517,7 @@ def sync_window(state: dict, pid, slot: str | None = None) -> str | None:
     slot = slot or win_slot(d)
     if slot not in BUCKETS:
         return None
+    model = model if model in BUCKETS else slot
     cur = slot_current(state, slot)
     obj = _load(live_path(slot))
     if not cur or not isinstance(obj, dict):
@@ -438,8 +530,30 @@ def sync_window(state: dict, pid, slot: str | None = None) -> str | None:
             _write_atomic(d / WIN_SLOT_FILE, slot)
         mine = _load(d / CRED_NAME)
         if mine is not None and sa._obj_fingerprint(mine) == sa._obj_fingerprint(obj):
+            _note_label(d, cur)
+            _clear_kept(d)
+            return None
+        held = win_label(d) if mine is not None else None
+        if (not force and held and held != cur and _long_lived(mine)
+                and window_can_keep(state, held, model)):
+            # 창이 쥔 계정으로 지금 모델을 계속 쓸 수 있다. 로그인을 바꾸면 대화가 끊기므로 그대로 둔다
+            _note_label(d, held)
+            mark = f"{held}>{slot}:{cur}:{model}"
+            try:
+                before = (d / WIN_KEPT_FILE).read_text(encoding="utf-8").strip()
+            except OSError:
+                before = ""
+            if before != mark:
+                _write_atomic(d / WIN_KEPT_FILE, mark)
+                log(f"창 {pid}: {slot} 자리 계정은 '{cur}' 지만 이 창이 쥔 '{held}' 로 {model} 을 계속 쓸 수 있어 "
+                    f"로그인을 그대로 둔다(대화 끊김 방지)")
             return None
         _write_atomic(d / CRED_NAME, json.dumps(obj))
+        _note_label(d, cur)
+        _clear_kept(d)
+        if held and held != cur:
+            log(f"창 {pid}: 쥔 계정 '{held}' 로 {model} 을 못 써서 {slot} 자리 계정 '{cur}' 로 옮긴다"
+                + (" (새로 켜거나 한도로 끝나 붙들지 않음)" if force else ""))
     except OSError as e:
         log(f"창 {pid}: 자격 맞추기 실패({type(e).__name__})")
         return None
@@ -455,8 +569,34 @@ def sync_window(state: dict, pid, slot: str | None = None) -> str | None:
     return cur
 
 
+def _note_label(d: Path, label: str | None) -> None:
+    if not label:
+        return
+    try:
+        if (d / WIN_LABEL_FILE).read_text(encoding="utf-8").strip() == label:
+            return
+    except OSError:
+        pass
+    try:
+        _write_atomic(d / WIN_LABEL_FILE, label)
+    except OSError:
+        pass
+
+
+def _clear_kept(d: Path) -> None:
+    try:
+        (d / WIN_KEPT_FILE).unlink()
+    except OSError:
+        pass
+
+
 def sync_windows(state: dict) -> list:
-    """창 폴더를 쓰는 모든 창의 자격을 제 자리 계정으로 맞춘다(자리 계정이 바뀐 뒤 부른다)."""
+    """창 폴더를 쓰는 모든 창의 자격을 맞춘다(자리 계정이 바뀐 뒤 부른다).
+
+    창이 쥔 계정으로 그 창의 지금 모델을 계속 쓸 수 있으면 그대로 둔다(sync_window). 예전엔 자리 계정이
+    바뀌면 그 자리 창을 전부 끌고 가서, 되돌리기가 D → B → D 로 1분 안에 왕복한 날(2026-11-29 16:51,
+    17:39) 대화 중인 Opus 창 4개가 두 번씩 조직이 바뀌었다.
+    """
     root = POOL_ROOT / WIN_SUB
     if not root.is_dir():
         return []
@@ -465,10 +605,101 @@ def sync_windows(state: dict) -> list:
     for d in root.iterdir():
         if not d.is_dir():
             continue
-        slot = (claims.get(win_owner(d) or "") or {}).get("slot")
-        if sync_window(state, str(d), slot if slot in BUCKETS else None):
+        item = claims.get(win_owner(d) or "") or {}
+        slot = item.get("slot")
+        if sync_window(state, str(d), slot if slot in BUCKETS else None, model=item.get("bucket")):
             out.append(d.name)
     return out
+
+
+def window_accounts(state: dict) -> list:
+    """창 폴더를 쓰는 살아 있는 창마다 (폴더, 쥔 계정, 지금 모델 칸, 자리). 표시가 없는 창은 뺀다."""
+    root = POOL_ROOT / WIN_SUB
+    if not root.is_dir():
+        return []
+    claims = st._clean_claims(state.get("session_claims"))
+    out = []
+    for d in root.iterdir():
+        if not d.is_dir():
+            continue
+        item = claims.get(win_owner(d) or "") or {}
+        model, slot = item.get("bucket"), item.get("slot")
+        if model not in BUCKETS or slot not in BUCKETS:
+            continue
+        held = win_label(d)
+        if held:
+            out.append((d, held, model, slot))
+    return out
+
+
+def window_exhausted(label: str, bucket: str, threshold: float = 100.0) -> bool:
+    """창이 쥔 계정 `label` 의 `bucket` 칸이 지금 바닥인가(실제로 읽는다). 못 읽으면 기록(seen_full·막힘)으로."""
+    if usage_check is None or not label or not bucket:
+        return False
+    b = bucket if label in stored_labels(bucket) else next((x for x in BUCKETS if label in stored_labels(x)), None)
+    u = _read_usage(b, label) if b else None
+    with st.with_lock():
+        state = st.load_state()
+        if not u:
+            return (st.is_blocked(state, label=label) or st.is_scoped_blocked(state, label, bucket)
+                    or seen_full(state, label, bucket))
+        st.note_weekly_reset(state, label, u.get("weekly_reset"))
+        st.note_usage(state, label, u)
+        kind = usage_check.which_limit(u, threshold=threshold, bucket=bucket)
+        if kind:
+            _mark_exhausted(state, label, bucket, kind, u)
+        st.save_state(state)
+    return bool(kind)
+
+
+def _check_window_accounts(threshold: float) -> list:
+    """자리 계정이 아닌 계정을 쥔 창들의 그 계정 사용량을 읽어 기록한다. 읽은 (계정, 칸) 목록.
+
+    자리 계정은 ensure 가 이미 읽는다. 창이 제 계정을 붙든 뒤로는(2026-11-30) 그 계정을 아무도 안 읽으면
+    바닥나도 모른다. 계정마다 한 번만 읽고(429 방지), `threshold` 이상인 칸은 막힘으로 적어 다음
+    sync_windows 가 그 창만 자리 계정으로 옮기게 한다. 조회는 잠금 밖에서, 기록은 잠금 안에서 한다.
+    """
+    if usage_check is None:
+        return []
+    try:
+        state = st.load_state()
+    except Exception:
+        return []
+    want = {}
+    for d, held, model, slot in window_accounts(state):
+        if held == slot_current(state, slot):
+            continue
+        want.setdefault(held, set()).add(model)
+    if not want:
+        return []
+    got = {}
+    for label, models in want.items():
+        b = next((x for x in sorted(models) if label in stored_labels(x)), None) \
+            or next((x for x in BUCKETS if label in stored_labels(x)), None)
+        if not b:
+            continue
+        u = _read_usage(b, label)
+        if not u:
+            log(f"창 계정 확인: '{label}' 사용량을 못 읽었다(사유={getattr(usage_check, 'last_error', None)}). 기록으로 판단한다")
+            continue
+        got[label] = (u, models)
+    if not got:
+        return []
+    done = []
+    with st.with_lock():
+        state = st.load_state()
+        for label, (u, models) in got.items():
+            st.note_weekly_reset(state, label, u.get("weekly_reset"))
+            st.note_usage(state, label, u)
+            for m in models:
+                kind = usage_check.which_limit(u, threshold=threshold, bucket=m)
+                if kind:
+                    _mark_exhausted(state, label, m, kind, u)
+                    log(f"창 계정 확인: 창이 쥔 '{label}' 의 {m} 칸이 바닥나 간다({kind}). 그 창은 자리 계정으로 옮긴다")
+                done.append((label, m))
+        sync_windows(state)
+        st.save_state(state)
+    return done
 
 
 def new_window(bucket: str | None) -> tuple:
@@ -497,7 +728,7 @@ def new_window(bucket: str | None) -> tuple:
         _fill_win_dir(d, slot_dir(bucket))
         _write_atomic(d / WIN_SLOT_FILE, str(bucket))
         with st.with_lock():
-            sync_window(st.load_state(), str(d), bucket)
+            sync_window(st.load_state(), str(d), bucket, force=True)   # 새 창은 자리 계정으로 켠다
         if _load(d / CRED_NAME) is None:
             return rc, path
         return rc, str(d)
@@ -530,7 +761,7 @@ def prepare_window(pid, bucket: str | None, reclaim: bool = True) -> tuple:
         _write_atomic(d / WIN_SLOT_FILE, str(bucket))
         with st.with_lock():
             state = st.load_state()
-            sync_window(state, pid, bucket)
+            sync_window(state, pid, bucket, force=True)   # 새로 켜는 창은 자리 계정 고르기를 따른다
         if _load(d / CRED_NAME) is None:
             return rc, path
         return rc, str(d)
@@ -1429,6 +1660,12 @@ def tend(threshold: float) -> list:
         # 3 은 자리 칸이 바닥났을 때만이라, 다른 창의 칸 때문에 갈아탄 것은 계정이 바뀌었는지로 본다
         if rc == ENSURE_SWITCHED or (cur and cur != before):
             switched.append(b)
+    try:
+        if (POOL_ROOT / WIN_SUB).is_dir():
+            # 자리 계정이 아닌 제 계정을 붙든 창: 그 계정도 실제 사용량을 읽어 바닥이면 그 창만 옮긴다
+            _check_window_accounts(threshold)
+    except Exception as e:
+        log(f"창 계정 확인 중 오류({type(e).__name__})")
     try:
         if (POOL_ROOT / WIN_SUB).is_dir():
             with st.with_lock():

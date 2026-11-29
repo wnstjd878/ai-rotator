@@ -69,7 +69,12 @@ MODEL_RE = re.compile(r"\|\s*((?:Fable|Opus|Sonnet|Haiku)[^|]*?)\s*\|")
 # 글자를 넣으면 대기가 취소되고 그 줄이 보내지므로 이어가기 대상이다.
 # 2026-11-26 추가: 배경 작업자가 같은 한도로 죽으면 "● Agent "..." failed: ... hit your weekly limit" 이 붙는다.
 # 새 답변이 아니라 같은 한도의 알림이라 이걸 답변으로 보면 창을 멈춤으로 못 본다(lune-seo2 창이 그대로 남음).
-NOISE_BULLET = re.compile(r"^●\s*(Ran \d+ .*hook|Remote Control|Update installed|Usage limit reached|Agent \".*\" failed:.*(API error|limit))", re.I)
+# 2026-11-30 추가: 기다리던 창의 로그인이 바뀌면 claude 가 "● Automatic continue stopped · your login changed or ended ·
+# send a prompt to continue" 를 붙이고 자동 이어가기를 취소한다. 새 답변이 아니라 "글을 넣어 달라" 는 표시다.
+# 대화 중 조직이 바뀌면 "● Claude can't use thinking from another organization" 도 붙는다(같은 갈래의 알림).
+NOISE_BULLET = re.compile(r"^●\s*(Ran \d+ .*hook|Remote Control|Update installed|Usage limit reached"
+                          r"|Automatic continue stopped|Claude can't use thinking from another organization"
+                          r"|Agent \".*\" failed:.*(API error|limit))", re.I)
 # 2026-11-26: 새 판 claude 는 한도 뒤에 "What do you want to do? 1. Stop and wait for limit to reset ..." 고르기
 # 창을 띄운다. 이 창이 떠 있으면 입력 칸이 없어 멈춤으로 못 봤다. Esc(취소)로 닫은 뒤 이어가기를 넣는다.
 LIMIT_MENU_RE = re.compile(r"Stop and wait for limit to reset|Switch to usage credits", re.I)
@@ -439,8 +444,32 @@ def window_places(pids, parents: dict | None = None, state: dict | None = None) 
             if item and st._same_process(key, item.get("started")) is not False:
                 out[pid] = {"where": f"slot:{item['slot']}" if item.get("slot") else "shared",
                             "model": item.get("model"), "claimed": True}
+                # 창 전용 폴더의 창은 자리 계정이 아닌 제 계정을 쥐고 있을 수 있다(2026-11-30 붙들기).
+                # 그 창이 실제로 쥔 계정으로 판단한다. ':' 뒤는 그 계정을 쥔 시각(그 전 거절은 그 계정 몫이 아니다)
+                acct = _window_account(key)
+                if acct:
+                    out[pid]["where"] = acct
                 break
     return out
+
+
+def _window_account(key) -> str | None:
+    """창 표시 번호 → 'acct:<계정>:<쥔 시각>'. 창 전용 폴더가 아니거나 계정을 모르면 None."""
+    try:
+        import slot_pool as sp
+        d = sp.win_dir(key)
+        if not d.is_dir():
+            return None
+        label = sp.win_label(d)
+        if not label:
+            return None
+        try:
+            since = (d / sp.WIN_LABEL_FILE).stat().st_mtime
+        except OSError:
+            since = 0.0
+        return f"acct:{label}:{since:.0f}"
+    except Exception:
+        return None
 
 
 def _process_table() -> dict:
@@ -588,6 +617,12 @@ def nudge_stalled(usable, *, log=print, now: float | None = None, home: Path = C
         if on_limit is not None and where and scr["limit_bucket"]:
             try:
                 on_limit(where, scr["limit_bucket"], float(seen[skey]))
+                if str(where).startswith("acct:"):
+                    # 거절을 적으면서 그 창을 다른 계정으로 옮겼을 수 있다. 옮긴 계정으로 다시 판단한다
+                    again = (places([pid]) or {})
+                    pl2 = again.get(pid) or again.get(str(pid))
+                    if isinstance(pl2, dict) and pl2.get("where"):
+                        where = pl2["where"]
             except Exception:
                 pass
         # 모델: 한도 문구 속 이름 → 화면 상태줄 → 창 표시(상태줄이 /model 때 갱신) → 대화 기록 순.

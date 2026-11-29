@@ -981,6 +981,10 @@ def _usable_now(model, where: str | None = None) -> bool:
     bucket = usage_check.bucket_for_model(model)
     # 기준은 100%(실제로 거절받는가). 97% 로 보면 마지막 수단으로 97~99% 계정에 옮긴 뒤에도
     # 멈춘 창에 이어가기를 안 넣는다(2026-09-23). 미리 넘기는 판단은 창 지키기가 따로 한다.
+    if where and where.startswith("acct:"):
+        # 창 전용 폴더의 창이 실제로 쥔 계정(2026-11-30). 그 계정의 그 모델 칸을 실제로 읽어 본다
+        label = where.split(":")[1]
+        return bool(label) and not slot_pool.window_exhausted(label, bucket, threshold=NUDGE_PCT)
     if where and where.startswith("slot:"):
         return bool(slot_pool.usable_now(where[len("slot:"):], NUDGE_PCT, model_bucket=bucket))
     if where != "shared":
@@ -1009,6 +1013,14 @@ def _account_for_where_at(state: dict, where: str | None, at: float) -> str | No
     문구가 남아 있어서, 지금 계정을 적으면 멀쩡한 계정을 막는다(2026-09-13 자리 오판과 같은 함정).
     기록이 `at` 이전을 못 덮으면 None 을 돌려준다(지금 계정으로 넘겨짚지 않는다).
     """
+    if where and where.startswith("acct:"):
+        # 창이 쥔 계정. 그 계정을 쥔 시각보다 앞선 거절이면 그 계정 몫이 아니다(바뀌기 전 계정의 거절)
+        parts = where.split(":")
+        try:
+            since = float(parts[2]) if len(parts) > 2 else 0.0
+        except ValueError:
+            since = 0.0
+        return parts[1] if len(parts) > 1 and parts[1] and since <= at else None
     if where == "shared" or where is None:
         kinds = ("switched",)
     elif where.startswith("slot:"):
@@ -1070,6 +1082,9 @@ def _record_window_limit(where: str | None, bucket: str, at: float) -> None:
             if not until or until <= time.time():
                 return
             st.mark_scoped_blocked(state, label, bucket, until)
+            if where and where.startswith("acct:"):
+                # 그 계정을 쥔 창들만 자리 계정으로 옮긴다(바로 옮겨야 이번 회차에 이어가기를 넣는다)
+                slot_pool.sync_windows(state)
             st.save_state(state)
             log(f"창 거절 반영: '{label}' 의 {bucket} 칸을 막힘으로 적었다(창이 한도 거절 화면에 멈춰 있음)")
     except Exception as e:
@@ -1147,10 +1162,13 @@ def claim_session(pid, model: str | None = None, argv=None, launch: bool = False
                 prev = st._clean_claims(state.get("session_claims")).get(str(int(pid))) or {}
             except (TypeError, ValueError):
                 prev = {}
-            st.note_session_claim(state, pid, bucket, label, model=want, slot=slot)
             if win and slot:
                 slot_pool.bind_window(win, pid)   # 앱이 만든 창 폴더면 이때 주인 번호를 적는다
-                slot_pool.sync_window(state, win, slot)
+                # 창이 쥔 계정으로 새 모델을 쓸 수 있으면 로그인을 안 바꾼다(2026-11-30: 모델만 바꿨는데 조직이
+                # 바뀌어 대화가 끊기고, 바뀌는 순간의 요청이 Fable 0% 계정으로 나가 한도에 걸렸다)
+                slot_pool.sync_window(state, win, slot, model=bucket)
+                label = slot_pool.win_label(win) or label
+            st.note_session_claim(state, pid, bucket, label, model=want, slot=slot)
             st.save_state(state)
         if win and slot and (prev.get("slot") != slot or not prev):
             # 창이 다른 모델 자리로 옮겼거나 표시가 새로 생겼다. 그 자리에 창이 없었으면 창 지키기가 계정을
@@ -1163,6 +1181,17 @@ def claim_session(pid, model: str | None = None, argv=None, launch: bool = False
     if not launch and prev.get("model") and model_alias(prev.get("model")) != model_alias(want):
         remember_model(want)
     return bucket
+
+
+def _slot_next_for_window(win_pid, bucket: str) -> bool:
+    """창이 쥔 계정이 그 모델 한도로 끝났다: 자리 계정을 확인하고 그 창 폴더를 자리 계정으로 옮긴다.
+    옮길 계정이 있으면 True. 자리 계정은 밀어내지 않는다(그 계정은 멀쩡하다)."""
+    rc, cur = slot_pool.ensure(bucket, threshold=100.0)
+    if not cur:
+        return False
+    with st.with_lock():
+        slot_pool.sync_window(st.load_state(), str(slot_pool.win_dir(win_pid)), bucket, model=bucket, force=True)
+    return True
 
 
 def _spawn_slot_ensure(bucket: str) -> None:
@@ -2737,13 +2766,39 @@ def main():
         if own_dir and window_bucket and slot_pool.stored_labels(window_bucket):
             # 창 전용 폴더의 창은 지금 모델의 자리에 앉아 있다. 켤 때 모델이 아니라 그 자리를 본다
             bucket, window_bucket = window_bucket, None
+        # 창이 자리 계정이 아닌 제 계정을 붙들고 있었으면(2026-11-30) 한도로 끝났는지는 **그 계정**으로 본다.
+        # 자리 계정을 보면 멀쩡한 자리 계정을 밀어내거나, 한도로 끝난 창을 정상 종료로 보고 안 되켠다.
+        held = None
+        if own_dir and bucket and slot_pool.enabled() and slot_pool.stored_labels(bucket):
+            try:
+                held = slot_pool.win_label(slot_pool.win_dir(win_pid))
+                if held == slot_pool.slot_current(st.load_state(), bucket):
+                    held = None
+            except Exception:
+                held = None
         if argv[0] == "--slot-next":
             if not (bucket and slot_pool.enabled() and slot_pool.stored_labels(bucket)):
                 return 0
-            rc, cur = slot_pool.ensure(bucket, threshold=100.0, force_next=True)
+            if held:
+                rc, cur = slot_pool.ensure(bucket, threshold=100.0)   # 자리 계정은 그대로 두고 확인만
+                rc = ENSURE_SWITCHED if cur else rc
+            else:
+                rc, cur = slot_pool.ensure(bucket, threshold=100.0, force_next=True)
+            if own_dir and cur:
+                # 한도로 끝난 창은 붙들지 않는다. 기록이 아직 없어(끝난 걸 막 알았다) 붙들기 판단이 "쓸 수 있음" 으로
+                # 나오면 같은 바닥 계정으로 되켜져 8번 돈다
+                with st.with_lock():
+                    slot_pool.sync_window(st.load_state(), str(slot_pool.win_dir(win_pid)), bucket, model=bucket, force=True)
             if cur:
                 print(str(slot_pool.slot_dir(bucket)))
             return rc
+        if held and argv[0] == "--slot-check":
+            gone = slot_pool.window_exhausted(held, bucket)
+            if gone:
+                return ENSURE_SWITCHED if _slot_next_for_window(win_pid, bucket) else 2
+            # 창 계정이 멀쩡하면 정상 종료다. 자리 계정 확인은 창 지키기가 따로 한다
+            print(str(slot_pool.slot_dir(bucket)))
+            return 0
         rc, path = slot_pool.prepare(bucket, reclaim=(argv[0] == "--slot-prepare"), window_bucket=window_bucket)
         if path:
             print(path)

@@ -22,6 +22,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import shutil
 import os
 import subprocess
 import sys
@@ -2793,7 +2794,7 @@ def main():
                      case_stale_scoped_block, case_stale_account_block,
                      case_push_fail_alert, case_tend_windows,
                      case_usage_cache_backoff, case_nudge_stalled,
-                     case_window_limit_from_screen, case_slot_pool, case_slot_expiring_first, case_slot_window_dirs, case_slot_fresh_switch,
+                     case_window_limit_from_screen, case_slot_pool, case_slot_expiring_first, case_slot_window_dirs, case_window_keeps_account, case_slot_fresh_switch,
                      case_last_resort_shared, case_revive_clears_shared,
                      case_fresh_before_install, case_launch_probe,
                      case_env_token_inject, case_env_token_dead):
@@ -4703,6 +4704,291 @@ def case_slot_expiring_first(tmp):
         claude_pool.release_session(7102)
 
 
+def case_window_keeps_account(tmp):
+    """[58-4] 창은 제 계정을 붙든다 (2026-11-30 사고 뒤 근원 수정).
+
+    사고: Fable 로 일하던 창(A)이 12초 동안 Opus 로 잡혀 로그인이 D 로 바뀌었다가 A 로 돌아왔다. 그 사이
+    "thinking from another organization", D(Fable 0%) 로 나간 요청의 "Fable limit · resets 2am",
+    "Automatic continue stopped · your login changed" 가 차례로 떴고 창이 멈췄다.
+    """
+    print()
+    print("[58-4] 창은 제 계정을 붙든다: 모델을 바꾸거나 자리 계정이 바뀌어도 쓸 수 있으면 로그인 그대로")
+    import slot_pool as sp
+    import usage_check as uc
+    import session_nudge as sn
+
+    tmp = Path(tmp)
+    setup(tmp, ["A", "B", "D", "E"], "A")
+    os.environ.pop("AIROTATOR_NO_SLOTS", None)
+    if os.name != "nt":
+        os.environ["AIROTATOR_NO_SLOTS"] = "1"
+        return
+    real = (sp.POOL_ROOT, sp.STORE_ROOT, sp.CLAUDE_HOME, sp.LOG_FILE, claude_pool.usage_check, st._pid_alive,
+            sp._has_window, sp._read_usage, sp._long_lived, sp.BASE, st._pid_started, st._same_process,
+            claude_pool._spawn_slot_ensure)
+    sp._has_window = lambda keys, procs=None: keys
+    sp._long_lived = lambda obj: True
+    sp.BASE = tmp
+    claude_pool._spawn_slot_ensure = lambda b: None
+    starts = {}
+    st._pid_started = lambda pid: starts.get(str(pid))
+    st._same_process = lambda pid, started: (None if started is None or starts.get(str(pid)) is None
+                                             else abs(starts[str(pid)] - float(started)) <= 10.0)
+    sp.POOL_ROOT, sp.STORE_ROOT, sp.LOG_FILE = tmp / "pool", tmp / "creds" / "slots", tmp / "rotator.log"
+    sp.CLAUDE_HOME = tmp / "home"
+    (sp.CLAUDE_HOME / "projects").mkdir(parents=True)
+    (sp.CLAUDE_HOME / "settings.json").write_text('{"model":"opus"}', encoding="utf-8")
+    now = time.time()
+    labels = ("A", "B", "D", "E")
+
+    def cred(label):
+        return {"claudeAiOauth": {"accessToken": "x", "refreshToken": f"rt-{label}",
+                                  "expiresAt": int((now + 3600) * 1000)}}
+
+    def fp(path):
+        return sa._obj_fingerprint(sp._load(path))
+
+    def holds(pid):
+        got = fp(sp.win_dir(pid) / ".credentials.json")
+        return next((l for l in labels if fp(sp.store_path("Opus", l)) == got), None)
+
+    for b in ("Opus", "Fable"):
+        for l in labels:
+            sa._write_owner_only(sp.store_path(b, l), cred(l))
+
+    def u(weekly=20.0, fable=20.0, wreset=now + 5 * 86400):
+        return {"weekly_pct": weekly, "session_pct": None, "weekly_reset": wreset, "session_reset": None,
+                "scoped": {"Fable": {"pct": fable, "reset": wreset}}}
+
+    # 사고 당시와 같은 모양: A 는 Fable 이 남고(21%), D 는 Fable 이 바닥(100%), B 는 Fable 바닥·주간 여유
+    usage = {"A": u(17, 21, now + 6 * 86400), "B": u(65, 100, now + 4 * 86400),
+             "D": u(94, 100, now + 3600), "E": u(100, 84, now + 2 * 86400)}
+    reads = []
+
+    def fake_read(bucket, label):
+        reads.append(label)
+        got = usage.get(label)
+        return dict(got) if got else None
+    sp._read_usage = fake_read
+    claude_pool.usage_check = uc
+    alive = set()
+    st._pid_alive = lambda pid: str(pid) in alive
+
+    def open_win(pid, bucket, model):
+        alive.add(str(pid)); starts[str(pid)] = 100.0 + pid
+        sp.prepare_window(pid, bucket, reclaim=False)
+        claim(pid, model, launch=True)
+
+    def claim(pid, model, launch=False):
+        os.environ["CLAUDE_CONFIG_DIR"] = str(sp.win_dir(pid))
+        try:
+            claude_pool.claim_session(pid, model=model, launch=launch)
+        finally:
+            del os.environ["CLAUDE_CONFIG_DIR"]
+
+    def logged():
+        try:
+            return sp.LOG_FILE.read_text(encoding="utf-8")
+        except OSError:
+            return ""
+
+    def cli(*args):
+        old = sys.argv
+        sys.argv = ["claude_pool.py", *map(str, args)]
+        try:
+            import io, contextlib
+            with contextlib.redirect_stdout(io.StringIO()):
+                return claude_pool.main()
+        finally:
+            sys.argv = old
+
+    try:
+        with st.with_lock():
+            s0 = st.load_state()
+            sp.switch(s0, "Fable", "A", "시험")
+            sp.switch(s0, "Opus", "D", "시험")
+            st.save_state(s0)
+
+        # ── (1) 사고 재현: Fable 창(A) 이 Opus 로 잡혔다가 12초 뒤 Fable 로 돌아온다 ─────────────
+        open_win(8101, "Fable", "claude-fable-5-2")
+        check("Fable 창은 Fable 자리 계정 A 로 켜진다", holds(8101) == "A", holds(8101))
+        d1 = sp.win_dir(8101)
+        before = (d1 / ".credentials.json").stat().st_mtime_ns
+        n_log = logged().count("자격으로 맞춤")
+        claim(8101, "Opus 5.5")
+        check("Opus 로 잡혀도 A 로 Opus 를 쓸 수 있으니 로그인 그대로 A", holds(8101) == "A", holds(8101))
+        check("그 창의 자리는 Opus 로 옮겨 적는다(표시)", (d1 / ".slot").read_text(encoding="utf-8") == "Opus")
+        claim(8101, "Fable 5.2")
+        check("Fable 로 돌아와도 그대로 A", holds(8101) == "A", holds(8101))
+        check("두 번 바꾸는 동안 자격 파일을 한 번도 안 썼다(조직이 안 바뀜)",
+              (d1 / ".credentials.json").stat().st_mtime_ns == before and logged().count("자격으로 맞춤") == n_log)
+        check("표시에 적힌 계정도 A", st.load_state()["session_claims"]["8101"].get("label") == "A",
+              st.load_state()["session_claims"]["8101"])
+
+        # ── (2) Opus 창(D) 에서 Fable 로 바꾸면 D 는 Fable 0% → 그때만 Fable 자리 A 로 옮긴다 ──────
+        with st.with_lock():
+            s1 = st.load_state()
+            st.mark_scoped_blocked(s1, "D", "Fable", now + 3600)
+            st.mark_scoped_blocked(s1, "B", "Fable", now + 4 * 86400)
+            st.save_state(s1)
+        open_win(8102, "Opus", "claude-opus-5-5")
+        check("Opus 창은 Opus 자리 계정 D 로 켜진다", holds(8102) == "D", holds(8102))
+        claim(8102, "Fable 5.2")
+        check("D 로 Fable 을 못 쓰니 Fable 자리 A 로 옮긴다", holds(8102) == "A", holds(8102))
+        claim(8102, "Opus 5.5")
+        check("다시 Opus 로 돌아와도 A 로 Opus 를 쓸 수 있어 왔다 갔다 안 한다", holds(8102) == "A", holds(8102))
+
+        # ── (3) 자리 계정이 바뀌어도(되돌리기 D → B → D 왕복) 대화 중인 창은 그대로 ─────────────────
+        open_win(8103, "Opus", "claude-opus-5-5")
+        check("새 Opus 창은 D", holds(8103) == "D", holds(8103))
+        with st.with_lock():
+            s2 = st.load_state()
+            sp.switch(s2, "Opus", "B", "시험: 한도로 끝난 뒤")
+            sp.sync_windows(s2)
+            sp.switch(s2, "Opus", "D", "시험: 초기화 이른 계정으로 되돌림")
+            sp.sync_windows(s2)
+            sp.switch(s2, "Opus", "B", "시험: 또")
+            sp.sync_windows(s2)
+            st.save_state(s2)
+        check("자리 계정이 D→B→D→B 로 왕복해도 D 창은 D 그대로", holds(8103) == "D", holds(8103))
+        check("A 를 쥔 창들도 그대로", holds(8101) == "A" and holds(8102) == "A", (holds(8101), holds(8102)))
+        open_win(8104, "Opus", "claude-opus-5-5")
+        check("그 뒤 새로 켠 Opus 창은 지금 자리 계정 B 로 켜진다", holds(8104) == "B", holds(8104))
+
+        # ── (4) 창이 쥔 계정이 실제로 바닥나면(창 지키기가 읽음) 그 창만 옮긴다 ─────────────────────
+        usage["D"] = u(98, 100, now + 3600)    # D 주간 98% (97% 에서 미리 넘김)
+        reads.clear()
+        sp.tend(claude_pool.PREEMPT_PCT)
+        check("창 지키기가 자리 계정이 아닌 D(창이 쥔 계정)도 읽는다", "D" in reads, reads)
+        check("D 가 97% 를 넘자 D 창만 자리 계정 B 로 옮긴다", holds(8103) == "B", holds(8103))
+        check("A 를 쥔 창은 A 가 멀쩡해 그대로", holds(8101) == "A" and holds(8102) == "A")
+        check("옮긴 이유가 기록에 남는다", "쥔 계정 'D'" in logged())
+        reads.clear()
+        sp.tend(claude_pool.PREEMPT_PCT)
+        check("다음 회차엔 이미 옮겨서 아무 창도 또 안 바뀐다",
+              holds(8103) == "B" and holds(8104) == "B" and holds(8101) == "A")
+
+        # ── (5) 기록 판단: 낡은 높은 값으로는 안 밀고, 최근 값·초기화 지난 값을 구분한다 ─────────────
+        s5 = st.load_state()
+        s5["usage_seen"] = {"A": {"weekly_pct": 99.0, "session_pct": None, "weekly_reset": now + 86400,
+                                  "session_reset": None, "scoped": {}, "at": round(now - 3 * 3600)}}
+        check("3시간 전에 읽은 99% 로는 안 민다(낡은 값)", sp.window_can_keep(s5, "A", "Opus", now))
+        s5["usage_seen"]["A"]["at"] = round(now - 60)
+        check("1분 전에 읽은 99% 면 안 붙든다", not sp.window_can_keep(s5, "A", "Opus", now))
+        s5["usage_seen"]["A"]["weekly_reset"] = now - 10
+        check("초기화가 지난 99% 는 다시 찬 것으로 보고 붙든다", sp.window_can_keep(s5, "A", "Opus", now))
+        s5["usage_seen"]["A"] = {"weekly_pct": 10.0, "scoped": {"Fable": {"pct": 100.0, "reset": now + 3600}},
+                                 "at": round(now - 5 * 3600)}
+        check("초기화 전 100% 기록(seen_full)은 낡아도 안 붙든다", not sp.window_can_keep(s5, "A", "Fable", now))
+        check("같은 계정이라도 다른 칸(Opus)은 붙든다", sp.window_can_keep(s5, "A", "Opus", now))
+        check("저장본에 없는 계정은 안 붙든다", not sp.window_can_keep(s5, "Z", "Opus", now))
+        st.mark_blocked(s5, "A", now + 600, "시험")
+        check("계정 전체 막힘이면 안 붙든다", not sp.window_can_keep(s5, "A", "Opus", now))
+
+        # ── (6) 자격이 어느 저장본과도 안 맞으면(재로그인 등) 붙들지 않고 자리 계정으로 맞춘다 ───────────
+        (sp.win_dir(8104) / ".credentials.json").write_text(json.dumps(cred("모름")), encoding="utf-8")
+        (sp.win_dir(8104) / ".label").write_text("A", encoding="utf-8")
+        check("자격과 안 맞는 .label 은 안 믿는다", sp.win_label(sp.win_dir(8104)) is None, sp.win_label(sp.win_dir(8104)))
+        with st.with_lock():
+            sp.sync_windows(st.load_state())
+        check("모르는 자격이면 자리 계정 B 로 맞춘다", holds(8104) == "B", holds(8104))
+
+        # ── (7) 창이 끝났을 때(cc): 창이 쥔 계정 기준으로 판단한다 ──────────────────────────────────
+        # 8101(Fable 창, A 쥠). 자리 Fable 계정을 E 로 바꿔 A 가 자리 계정이 아니게 만든다
+        with st.with_lock():
+            s7 = st.load_state()
+            sp.switch(s7, "Fable", "E", "시험")
+            st.save_state(s7)
+        claim(8101, "Fable 5.2")
+        check("자리 Fable 이 E 로 바뀌어도 A 를 쥔 Fable 창은 A", holds(8101) == "A", holds(8101))
+        rc = cli("--slot-check", "--window", 8101, "--model", "fable")
+        check("창 계정 A 가 멀쩡하면 끝난 창은 정상 종료(0)", rc == 0, rc)
+        check("멀쩡한 자리 계정 E 를 안 밀어낸다", sp.slot_current(st.load_state(), "Fable") == "E")
+        usage["A"] = u(40, 100, now + 6 * 86400)   # A 의 Fable 이 바닥
+        rc = cli("--slot-check", "--window", 8101, "--model", "fable")
+        check("창 계정 A 의 Fable 이 바닥이면 한도로 끝난 것(3) → cc 가 되켠다", rc == claude_pool.ENSURE_SWITCHED, rc)
+        check("그 창은 자리 계정 E 로 옮겨져 되켜진다", holds(8101) == "E", holds(8101))
+        check("자리 계정 E 는 그대로(남의 한도로 밀려나지 않음)", sp.slot_current(st.load_state(), "Fable") == "E")
+        # --slot-next: 창이 쥔 계정이 자리 계정과 같을 때는 자리를 넘기고 그 창도 끌고 간다(되켜도 같은 바닥 X)
+        alive.add("8105"); starts["8105"] = 205.0
+        sp.prepare_window(8105, "Fable", reclaim=False)
+        claim(8105, "claude-fable-5-2", launch=True)
+        check("새 Fable 창은 E", holds(8105) == "E", holds(8105))
+        usage["B"] = u(65, 10, now + 4 * 86400)   # 넘어갈 곳: B 의 Fable 이 풀렸다
+        with st.with_lock():
+            s7 = st.load_state()
+            st.clear_scoped_bucket(s7, "B", "Fable")
+            st.save_state(s7)
+        rc = cli("--slot-next", "--window", 8105, "--model", "fable")
+        nxt = sp.slot_current(st.load_state(), "Fable")
+        check("한도로 끝난 창(자리 계정 E 쥠)은 자리를 넘기고 그 창도 새 계정으로", nxt != "E" and holds(8105) == nxt,
+              (rc, nxt, holds(8105)))
+
+        # ── (8) 이어가기: 사고 화면을 멈춤으로 보고, 창이 쥔 계정으로 판단한다 ───────────────────────
+        rule = "─" * 60
+        status = "  Opus 5.5 | 계정 A"
+        incident = ["● Claude can't use thinking from another organization",
+                    "  Claude's earlier thinking was written while you were signed in to another organization, so Claude can't use it now.",
+                    "  ⎿  You've hit your Fable limit · resets 2am (Asia/Seoul)",
+                    "     /usage-credits to finish what you’re working on.", "",
+                    "● Usage limit reached · set to continue automatically at 2am", "",
+                    "● Automatic continue stopped · your login changed or ended · send a prompt to continue", "",
+                    rule, ">", rule, status]
+        v = sn.parse_screen(incident)
+        check("사고 화면(로그인 바뀜으로 자동 이어가기 취소) = 멈춤·입력 칸 빔·Fable 칸",
+              v["stalled"] and v["input_empty"] and v["limit_bucket"] == "Fable", v)
+        check("그 뒤 진짜 답변이 붙으면 멈춤 아님",
+              not sn.parse_screen(incident[:-4] + ["● 이어서 진행합니다", "", rule, ">", rule, status])["stalled"])
+        check("조직 바뀜 알림만 있고 한도가 없으면 멈춤 아님",
+              not sn.parse_screen(incident[:2] + ["", rule, ">", rule, status])["stalled"])
+        alive.add("8106"); starts["8106"] = 206.0
+        sp.prepare_window(8106, "Opus", reclaim=False)
+        claim(8106, "claude-opus-5-5", launch=True)
+        got = sn._window_account("8106")
+        check("창 폴더 창의 자격 위치 = 그 창이 쥔 계정", got and got.startswith(f"acct:{holds(8106)}:"), got)
+        usage["B"] = u(65, 100, now + 4 * 86400)
+        check("쥔 계정 B 로 Opus 는 쓸 수 있다(이어가기 넣음)", claude_pool._usable_now("Opus 5.5", f"acct:B:{now:.0f}"))
+        check("쥔 계정 B 로 Fable 은 못 쓴다(이어가기 안 넣음)", not claude_pool._usable_now("Fable 5.2", f"acct:B:{now:.0f}"))
+        s8 = st.load_state()
+        check("거절이 그 계정을 쥐기 전이면 그 계정 몫이 아니다",
+              claude_pool._account_for_where_at(s8, f"acct:B:{now:.0f}", now - 60) is None)
+        check("쥔 뒤의 거절이면 그 계정 몫", claude_pool._account_for_where_at(s8, f"acct:B:{now - 120:.0f}", now) == "B")
+
+        # ── (9) 상태줄·사용량 조회가 창이 쥔 계정을 본다 ───────────────────────────────────────────────
+        import importlib.util
+        fake_home = tmp / "fakehome"
+        fw = fake_home / ".claude-pool" / "w" / "8101"
+        fw.mkdir(parents=True)
+        for name in (".label", ".slot", ".credentials.json"):
+            shutil.copy2(sp.win_dir(8101) / name, fw / name)
+        os.environ["CLAUDE_CONFIG_DIR"] = str(fw)
+        real_home = Path.home()
+        tmp = fake_home
+        try:
+            hooks = real_home / ".claude" / "hooks"
+            spec = importlib.util.spec_from_file_location("_up_test", hooks / "usage_probe.py")
+            mod = importlib.util.module_from_spec(spec)
+            real_ph = Path.home
+            Path.home = staticmethod(lambda: tmp)   # ~/.claude-pool/w 를 시험 폴더로
+            try:
+                spec.loader.exec_module(mod)
+            finally:
+                Path.home = real_ph
+            check("사용량 조회는 창이 쥔 계정(.label)으로 적는다",
+                  mod.WIN_LABEL == holds(8101) and mod.account_label() == holds(8101)
+                  and f"acct-{holds(8101)}" in str(mod.CACHE), (mod.WIN_LABEL, str(mod.CACHE)))
+        finally:
+            del os.environ["CLAUDE_CONFIG_DIR"]
+    finally:
+        (sp.POOL_ROOT, sp.STORE_ROOT, sp.CLAUDE_HOME, sp.LOG_FILE, claude_pool.usage_check, st._pid_alive,
+         sp._has_window, sp._read_usage, sp._long_lived, sp.BASE, st._pid_started, st._same_process,
+         claude_pool._spawn_slot_ensure) = real
+        os.environ["AIROTATOR_NO_SLOTS"] = "1"
+        os.environ.pop("CLAUDE_CONFIG_DIR", None)
+        for k in ("8101", "8102", "8103", "8104", "8105", "8106"):
+            claude_pool.release_session(k)
+
+
 def case_slot_window_dirs(tmp):
     """[58-3] 창 전용 폴더 (2026-11-27): 창마다 폴더를 따로 주고 자격만 지금 모델의 자리 계정으로 맞춘다."""
     print()
@@ -4791,7 +5077,9 @@ def case_slot_window_dirs(tmp):
         st_now = st.load_state()
         check("모델을 바꾼 창의 자리 = Fable", st_now["session_claims"]["7201"].get("slot") == "Fable",
               st_now["session_claims"]["7201"])
-        check("그 창 폴더 자격 = Fable 자리 계정 E", fp(d1 / ".credentials.json") == fp(sp.store_path("Fable", "E")))
+        # 2026-11-30: C 로 Fable 도 쓸 수 있으니 로그인을 안 바꾼다(바꾸면 조직이 달라 대화가 끊긴다)
+        check("그 창 폴더 자격 = 그대로 C(C 로 Fable 을 쓸 수 있음)", fp(d1 / ".credentials.json") == fp(sp.store_path("Opus", "C")))
+        check("창이 쥔 계정 기록 = C", sp.win_label(d1) == "C", sp.win_label(d1))
         check("다른 창은 그대로 C", fp(sp.win_dir(7202) / ".credentials.json") == fp(sp.store_path("Opus", "C")))
         check("Opus 자리가 채울 칸은 Opus 뿐(섞이지 않는다)", sp.slot_buckets(st_now, "Opus") == ("Opus",),
               sp.slot_buckets(st_now, "Opus"))
@@ -4814,16 +5102,27 @@ def case_slot_window_dirs(tmp):
         check("Opus 자리에는 다른 칸이 안 섞인다", sp.slot_buckets(st_now, "Opus") == ("Opus",), sp.slot_buckets(st_now, "Opus"))
         sp.ensure("Sonnet", threshold=97.0)   # 배경 확인이 하는 일: 자리를 앉히고 창 폴더를 맞춘다
         cur_s = sp.slot_current(st.load_state(), "Sonnet")
-        check("Sonnet 자리 계정 자격이 그 창 폴더에 들어간다",
-              cur_s and fp(sp.win_dir(7202) / ".credentials.json") == fp(sp.store_path("Sonnet", cur_s)), cur_s)
+        check("Sonnet 자리가 앉혀져도 C 로 Sonnet 을 쓸 수 있으면 그 창은 C 그대로",
+              cur_s and fp(sp.win_dir(7202) / ".credentials.json") == fp(sp.store_path("Opus", "C")), cur_s)
         os.environ["CLAUDE_CONFIG_DIR"] = str(sp.win_dir(7202))
         claude_pool.claim_session(7202, model="claude-opus-5-5")
         del os.environ["CLAUDE_CONFIG_DIR"]
         # (3) 자리 계정이 바뀌면 그 자리 창 폴더만 따라간다
         rc, cur = sp.ensure("Opus", threshold=100.0, force_next=True)
-        check("Opus 자리 계정이 바뀌면 Opus 창 폴더가 따라간다",
-              cur != "C" and fp(sp.win_dir(7202) / ".credentials.json") == fp(sp.store_path("Opus", cur)), (rc, cur))
-        check("Fable 창은 그대로 E", fp(d1 / ".credentials.json") == fp(sp.store_path("Fable", "E")))
+        check("Opus 자리 계정이 바뀌어도 C 로 계속 쓸 수 있으면 대화 중인 창은 C 그대로",
+              cur != "C" and fp(sp.win_dir(7202) / ".credentials.json") == fp(sp.store_path("Opus", "C")), (rc, cur))
+        with st.with_lock():
+            s3 = st.load_state()
+            st.mark_scoped_blocked(s3, "C", "Opus", now + 3600)
+            sp.sync_windows(s3)
+            st.save_state(s3)
+        check("C 의 Opus 가 막히면 그 Opus 창만 자리 계정으로 따라간다",
+              fp(sp.win_dir(7202) / ".credentials.json") == fp(sp.store_path("Opus", cur)), cur)
+        check("Fable 창은 C 로 Fable 을 쓸 수 있어 그대로 C", fp(d1 / ".credentials.json") == fp(sp.store_path("Opus", "C")))
+        with st.with_lock():
+            s3 = st.load_state()
+            st.clear_scoped_bucket(s3, "C", "Opus")
+            st.save_state(s3)
         # (4) 닫을 때: 바뀐 설정은 자리 폴더로, 폴더는 치우되 연결 너머 기록은 그대로
         (d1 / "settings.json").write_text('{"model":"fable"}', encoding="utf-8")
         os.utime(d1 / "settings.json", (now + 10, now + 10))
@@ -4870,8 +5169,8 @@ def case_slot_window_dirs(tmp):
               (sp.win_owner(ad), st_now["session_claims"].get("7301")))
         claude_pool.claim_session(7301, model="claude-fable-5-2")
         del os.environ["CLAUDE_CONFIG_DIR"]
-        check("앱 터미널도 모델을 바꾸면 Fable 자리 계정으로",
-              fp(ad / ".credentials.json") == fp(sp.store_path("Fable", sp.slot_current(st.load_state(), "Fable")))
+        check("앱 터미널도 모델을 바꾸면 Fable 자리로 옮기되, 쥔 계정으로 Fable 을 쓸 수 있어 로그인은 그대로",
+              fp(ad / ".credentials.json") == fp(sp.store_path("Opus", sp.slot_current(st.load_state(), "Opus")))
               and (ad / ".slot").read_text(encoding="utf-8") == "Fable",
               (sp.slot_current(st.load_state(), "Fable"), (ad / ".slot").read_text(encoding="utf-8"), st.load_state()["session_claims"].get("7301")))
         alive.discard("7301")
