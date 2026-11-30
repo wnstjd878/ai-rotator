@@ -570,6 +570,14 @@ def _save(path: Path, data: dict) -> None:
     os.replace(tmp, path)
 
 
+def _acct_of(where) -> str | None:
+    """창 자격 위치에서 계정 부분만. 'acct:A:123:moved' → 'acct:A'. 창 폴더가 아닌 창(slot:·shared)은 그대로."""
+    if not where:
+        return None
+    parts = str(where).split(":")
+    return ":".join(parts[:2]) if parts[0] == "acct" else str(where)
+
+
 def nudge_stalled(usable, *, log=print, now: float | None = None, home: Path = CLAUDE_HOME,
                   state_file: Path = NUDGE_FILE, windows=None, reader=None, typer=None,
                   start_of=None, places=None, on_limit=None) -> list:
@@ -673,7 +681,9 @@ def nudge_stalled(usable, *, log=print, now: float | None = None, home: Path = C
                 model = model or info.get("model")
         r = wins.get(key) or {}
         times = [t for t in (r.get("times") or []) if now - t < 86400]
-        if times and now - max(times) < MIN_GAP:
+        if times and now - max(times) < MIN_GAP and ("where" not in r or _acct_of(r["where"]) == _acct_of(where)):
+            # 넣자마자 같은 계정으로 또 멈춘 창에 계속 넣지 않는다. 다른 계정으로 옮겨진 뒤의 새 멈춤은 기다리지 않는다
+            # (2026-11-30 실창: 12:54 에 넣은 창이 C 로 막혔다가 12:57 A 로 옮겨졌는데 10분 간격 때문에 13:06 에야 넣었다)
             continue
         if len(times) >= DAY_CAP:
             if not r.get("capped"):
@@ -694,7 +704,7 @@ def nudge_stalled(usable, *, log=print, now: float | None = None, home: Path = C
             log(f"이어가기: '{name}' 창에 넣기 실패({res.get('why') or '알 수 없음'})")
             continue
         times.append(now)
-        wins[key] = {"times": times, "name": name}
+        wins[key] = {"times": times, "name": name, "where": where}
         changed = True
         sent.append(name)
         log(f"이어가기: 멈춘 '{name}' 창에 이어서 하라고 넣었다 ({scr['limit']}, 모델 {model or '모름'}, "

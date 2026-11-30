@@ -5206,6 +5206,37 @@ def case_window_keeps_account(tmp):
         left = list(target.parent.glob("*.swap"))
         check("동시에 써도 읽는 쪽이 깨진 자격을 본 적이 없다", not bad, f"깨짐 {len(bad)}번, 바꾸기 거절 {len(wfail)}번")
         check("바꾸기가 거절돼도 임시 파일(자격 사본)이 남지 않는다", not left, [p.name for p in left])
+
+        # (16) 넣은 지 10분 안에 또 멈춰도, 다른 계정으로 옮겨진 뒤의 멈춤이면 바로 넣는다(12:57→13:06 실창 지연)
+        nh = tmp / "nudge_home"
+        (nh / "sessions").mkdir(parents=True, exist_ok=True)
+        nstate = tmp / "nudge16.json"
+        stall = ["> 이어서", "  ⎿  You've hit your weekly limit · resets Dec 4, 8am (Asia/Seoul)", "",
+                 r120, ">", r120, "  cctest | - | Fable 5.2 | 계정 A"]
+        typed16 = []
+
+        def run16(t, where):
+            return sn.nudge_stalled(lambda m, w=None: True, log=lambda *_: None, now=t, home=nh, state_file=nstate,
+                                    windows=lambda: [31], reader=lambda ps: {31: {"title": "시험 창", "lines": stall}},
+                                    typer=lambda pid: (typed16.append(t), {"ok": True})[1], start_of=lambda pid: 1,
+                                    places=lambda ps: {31: {"where": where, "model": "Fable"}})
+        t0 = now
+        run16(t0, "acct:C:100")
+        stall[1] = "  ⎿  You've hit your Fable limit · resets 2am (Asia/Seoul)"   # 새 멈춤(서명이 다르다)
+        run16(t0 + 180, "acct:C:100")
+        check("같은 계정으로 또 멈추면 10분 기다린다(넣자마자 막히는 창에 계속 넣지 않음)", len(typed16) == 1, typed16)
+        run16(t0 + 240, f"acct:A:{int(t0 + 200)}:moved")
+        check("다른 계정으로 옮겨진 뒤의 멈춤이면 10분 안이어도 바로 넣는다", len(typed16) == 2, typed16)
+        stall[1] = "  ⎿  You've hit your session limit · resets 3am (Asia/Seoul)"
+        run16(t0 + 300, f"acct:A:{int(t0 + 200)}")
+        check("옮긴 계정에서 또 바로 멈추면 다시 10분 기다린다", len(typed16) == 2, typed16)
+        old = json.loads(nstate.read_text(encoding="utf-8"))
+        for v in old["windows"].values():
+            v.pop("where", None)   # 예전 판이 남긴 기록(계정 칸 없음)
+        nstate.write_text(json.dumps(old), encoding="utf-8")
+        stall[1] = "  ⎿  You've hit your Opus limit · resets 4am (Asia/Seoul)"
+        run16(t0 + 360, "acct:D:350:moved")
+        check("예전 기록(계정 모름)이면 예전처럼 10분 기다린다", len(typed16) == 2, typed16)
         for p in left:
             try:
                 p.unlink()
