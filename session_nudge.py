@@ -92,9 +92,16 @@ def _split_screen(lines: list):
     return lines[:top], lines[top + 1:bottom], lines[bottom + 1:]
 
 
+# 한도 고르기 창을 Esc 로 닫으면 그 창 테두리(──)가 입력 줄에 남는다(2026-11-30 12:48 실창: "> ──" 로 읽혀
+# 칸이 차 있다고 보고 이어가기를 안 넣었다). 테두리 글자는 사람이 친 글이 아니므로 뺀다.
+BOX_JUNK = "─━│┃╭╮╰╯▔▁"
+
+
 def _squash(s: str) -> str:
-    """입력 칸 글자 비교용: 공백·줄바꿈·앞의 '>' 표시를 뺀다(칸 폭에 따라 줄이 접힌다)."""
-    return re.sub(r"\s", "", s or "").lstrip(">❯")
+    """입력 칸 글자 비교용: 공백·줄바꿈·앞의 '>' 표시·남은 테두리 글자를 뺀다(칸 폭에 따라 줄이 접힌다)."""
+    s = re.sub(r"\s", "", s or "")
+    s = "".join(ch for ch in s if ch not in BOX_JUNK)
+    return s.lstrip(">❯")
 
 
 def parse_screen(lines: list) -> dict:
@@ -122,7 +129,7 @@ def parse_screen(lines: list) -> dict:
     if parts is None:
         return res
     history, box, tail = parts
-    res["input_empty"] = bool(box) and all(l.strip() in ("", ">", "❯") for l in box)
+    res["input_empty"] = bool(box) and all(_squash(l) == "" for l in box)
     for l in tail:
         m = MODEL_RE.search(l)
         if m:
