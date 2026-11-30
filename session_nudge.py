@@ -327,6 +327,16 @@ def _clear_box(k, h) -> bool:
     return _box(k) == ""
 
 
+def _redraw(k, h) -> None:
+    """Ctrl+L 로 claude 가 화면을 처음부터 다시 그리게 한다(대화·입력 칸 글은 그대로).
+
+    2026-11-30 12:55 실창: 한도 고르기 창을 닫은 뒤 화면이 한 줄 어긋나, 넣은 글이 입력 칸이 아니라 테두리 줄에
+    그려졌다. 이어가기는 칸에 글이 안 보인다고 Enter 를 안 눌렀고 글만 칸에 남았다. Ctrl+L 뒤에는 바로 맞게 보였다.
+    """
+    _put(k, h, "\x0c", vk=0x4C, ctrl=0x0008)   # LEFT_CTRL_PRESSED
+    time.sleep(1.2)
+
+
 def _console_type(k, text: str) -> dict:
     """입력 칸에 글자를 넣고, 칸에 그 글자만 보이면 Enter 를 누른다. {ok, why}."""
     h = k.CreateFileW("CONIN$", 0xC0000000, 3, None, 3, 0, None)
@@ -337,8 +347,10 @@ def _console_type(k, text: str) -> dict:
         # 삼킨다(2026-09-10 실측: 75자 문장 끝의 Enter 가 입력 칸 줄바꿈이 됐다).
         # 그 사이 사람이 친 글자와 섞였으면 Enter 를 누르지 않는다(검수 반영).
         want = _squash(text)
-        for _ in range(12):          # 화면이 늦게 그려질 수 있어 최대 6초 기다린다
+        for i in range(18):          # 화면이 늦게 그려질 수 있어 최대 9초 기다린다
             time.sleep(0.5)
+            if i == 11:
+                _redraw(k, h)        # 6초 지나도 안 보이면 화면이 어긋난 것일 수 있다. 다시 그리게 하고 한 번 더 본다
             if _box(k) == want:
                 return {"ok": _put(k, h, "\r"), "why": ""}
         # 끝내 안 맞으면 Enter 대신 입력 칸을 비운다. 안 비우면 나중에 사람이 친 글과 같이 전송되고,
@@ -377,15 +389,18 @@ def _helper_main(argv) -> int:
         else:
             try:
                 scr = parse_screen(_console_lines(k))   # 넣기 직전에 한 번 더 본다
-                if scr.get("limit_menu"):
-                    # 한도 고르기 창을 Esc(취소)로 닫는다. 1번(기다리기)·3번(유료 사용량)을 고르지 않는다
-                    h = k.CreateFileW("CONIN$", 0xC0000000, 3, None, 3, 0, None)
-                    try:
+                h = k.CreateFileW("CONIN$", 0xC0000000, 3, None, 3, 0, None)
+                try:
+                    if scr.get("limit_menu"):
+                        # 한도 고르기 창을 Esc(취소)로 닫는다. 1번(기다리기)·3번(유료 사용량)을 고르지 않는다
                         _put(k, h, "\x1b", vk=0x1B)
-                    finally:
-                        k.CloseHandle(h)
-                    time.sleep(1.5)
-                    scr = parse_screen(_console_lines(k))
+                        time.sleep(1.5)
+                    # 고르기 창을 닫은 뒤나 창 크기가 바뀐 뒤엔 화면이 어긋나 입력 칸을 잘못 읽는다.
+                    # 다시 그리게 한 뒤에 본다(_redraw 설명, 2026-11-30 12:48·12:55 실창)
+                    _redraw(k, h)
+                finally:
+                    k.CloseHandle(h)
+                scr = parse_screen(_console_lines(k))
                 if scr.get("limit_menu") or not (scr["stalled"] and scr["input_empty"]):
                     res = {"ok": False, "why": "한도 고르기 창이 안 닫힘" if scr.get("limit_menu") else "그 사이 상태가 바뀜"}
                 else:

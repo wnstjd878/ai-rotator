@@ -5014,6 +5014,159 @@ def case_window_keeps_account(tmp):
         check("창이 끝났을 때 확인은 못 읽어도 한도로 안 본다", sp.window_exhausted("A", "Fable") is False)
         usage["A"] = u(30, 10, now + 5 * 86400)
 
+        # ── [58-5] 지난번에 시험하지 않은 다섯 경우(2026-11-30 12:40~13:06 실창 시험에서 나온 화면 포함) ──────────
+        print("  [58-5] 실창 화면·로그인 거절·다른 머신 막힘·동시 쓰기")
+        r120 = "─" * 120
+        # (11) 한도 고르기 창을 Esc 로 닫은 뒤 남은 테두리(12:48 실창 그대로). 예전엔 "> ──" 를 글로 봐 안 넣었다
+        garbled = ["  ⎿  Interrupted ·What should Claude do instead?", "",
+                   "●Claude can't use thinking from another organization",
+                   "  Claude's earlier thinking was written while you were signed in to another organization, so Claude can't use it",
+                   "  ⎿  You've hit your weekly limit · resets Dec 4, 8am (Asia/Seoul)",
+                   "     /usage-credits to finish what you’reworking on.",
+                   r120, r120, "> ──",
+                   "─" * 62 + "0% 12/4 8시 재설정 |─계정 A·Fable자리",
+                   "  ⏵⏵ bypass permission. on (shift+tab to1cycle) ·←3 agentsd 100% 12/7 2시 재설정 | 계정 D·Fable자리"]
+        v = sn.parse_screen(garbled)
+        check("고르기 창을 닫고 테두리가 남은 화면 = 멈춤·입력 칸 빔", v["stalled"] and v["input_empty"], v)
+        typed = garbled[:8] + ["> 이어서 해 줘──"] + garbled[9:]
+        check("테두리 옆에 사람이 친 글이 있으면 빈 칸이 아니다", not sn.parse_screen(typed)["input_empty"])
+        check("입력 칸 비교는 테두리 글자를 뺀다", sn._squash("> ──이어서 해 ─") == "이어서해")
+        # (12) 계정을 강제로 옮긴 뒤: 생각 기록 경고는 알림일 뿐 대화는 이어진다(12:44 실창: D 로 옮긴 뒤 "270" 답)
+        moved_ok = ["> What is 269 plus 1?", "",
+                    "●Claude can't use thinking from another organization",
+                    "  Claude's earlier thinking was written while you were signed in to another organization",
+                    "", "●270", "", rule, ">", rule, status]
+        check("경고 뒤 답이 있으면 멈춤 아님(옮겨도 대화가 이어짐)", not sn.parse_screen(moved_ok)["stalled"])
+        moved_limit = moved_ok[:4] + ["  ⎿  You've hit your weekly limit · resets Dec 4, 8am (Asia/Seoul)", "",
+                                      rule, ">", rule, status]
+        check("경고 뒤 한도 줄만 있으면 멈춤(12:57 실창)", sn.parse_screen(moved_limit)["stalled"])
+
+        # (11-1) 화면이 어긋나 넣은 글이 안 보이면 다시 그리게 한 뒤 Enter 를 누른다(12:55 실창)
+        class _K:
+            def CreateFileW(self, *a):
+                return 1
+
+            def CloseHandle(self, h):
+                return 1
+        keys, redraws = [], []
+        real_put, real_box, real_sleep = sn._put, sn._box, sn.time.sleep
+        sn._put = lambda k, h, s, vk=0, ctrl=0: (keys.append(s), redraws.append(1) if s == "\x0c" else None, True)[2]
+        sn._box = lambda k: sn._squash(sn.NUDGE_LINE) if redraws else ""
+        sn.time.sleep = lambda s: None
+        try:
+            res = sn._console_type(_K(), sn.NUDGE_LINE)
+        finally:
+            sn._put, sn._box, sn.time.sleep = real_put, real_box, real_sleep
+        check("어긋난 화면: 다시 그린 뒤 글이 보이면 Enter", res.get("ok") and redraws and keys[-1] == "\r", (res, keys[-2:]))
+
+        # (13) 창이 쥔 계정의 로그인이 거절되면(자리 계정이 아니라 아무도 안 보던 경우) 그 창을 옮긴다
+        os.environ["AIROTATOR_NO_ALERT"] = "1"
+        for l in labels:
+            usage[l] = u(30, 10, now + 5 * 86400)
+        with st.with_lock():
+            s13 = st.load_state()
+            s13["scoped_blocked"], s13["blocked"], s13["usage_seen"] = {}, {}, {}
+            sp.switch(s13, "Fable", "B", "시험")
+            st.save_state(s13)
+        alive.add("8121"); starts["8121"] = 421.0
+        sp.prepare_window(8121, "Fable", reclaim=False)
+        claim(8121, "claude-fable-5-2", launch=True)
+        with st.with_lock():
+            s13 = st.load_state()
+            sp.switch(s13, "Fable", "A", "시험")
+            sp.sync_windows(s13)
+            st.save_state(s13)
+        check("시작: 8121 은 B 를 붙든다(자리는 A)", holds(8121) == "B", holds(8121))
+        real_status, real_err = uc.last_status, uc.last_error
+        usage["B"] = None
+        try:
+            uc.last_status, uc.last_error = 429, "조회 제한(429). 잠시 뒤 다시"
+            fr = sp._read_usage
+            sp._read_usage = lambda b, l: (setattr(uc, "last_status", 429), fr(b, l))[1]
+            sp._check_window_accounts(claude_pool.PREEMPT_PCT)
+            check("조회 제한(429)으로 못 읽은 것은 거절이 아니다(그대로 B)", holds(8121) == "B"
+                  and not st.is_blocked(st.load_state(), "B"), holds(8121))
+            sp._read_usage = lambda b, l: (setattr(uc, "last_status", 401), setattr(
+                uc, "last_error", "자격 만료, 갱신도 실패(재발급 열쇠 없음 또는 만료(1년 토큰이 거절됨, setup_token.py 로 다시 발급))"),
+                fr(b, l))[2]
+            sp._check_window_accounts(claude_pool.PREEMPT_PCT)
+            check("로그인 거절이면 그 창을 자리 계정 A 로 옮긴다", holds(8121) == "A", holds(8121))
+            s13 = st.load_state()
+            check("거절된 B 는 이 기계에서만 잠깐 막힌다", st.is_blocked(s13, "B")
+                  and float(s13["blocked"]["B"]) <= time.time() + sp.WIN_DEAD_HOLD + 5, s13.get("blocked"))
+            check("기록에 거절과 옮김이 남는다", "로그인이 거절됐다" in logged() and "창 8121" in logged())
+        finally:
+            sp._read_usage = fr
+            uc.last_status, uc.last_error = real_status, real_err
+            os.environ.pop("AIROTATOR_NO_ALERT", None)
+        usage["B"] = u(30, 10, now + 5 * 86400)
+
+        # (14) 다른 머신이 창이 쥔 계정을 바닥냈다: 이 기계는 못 읽어도(429) 공유된 막힘으로 그 창을 옮긴다
+        with st.with_lock():
+            s14 = st.load_state()
+            s14["scoped_blocked"], s14["blocked"], s14["usage_seen"] = {}, {}, {}
+            sp.switch(s14, "Fable", "D", "시험")
+            st.save_state(s14)
+        alive.add("8122"); starts["8122"] = 422.0
+        sp.prepare_window(8122, "Fable", reclaim=False)
+        claim(8122, "claude-fable-5-2", launch=True)
+        with st.with_lock():
+            s14 = st.load_state()
+            sp.switch(s14, "Fable", "A", "시험")
+            sp.sync_windows(s14)
+            st.save_state(s14)
+        check("시작: 8122 는 D 를 붙든다(자리는 A)", holds(8122) == "D", holds(8122))
+        usage["D"] = None   # 이 기계는 못 읽는다
+        with st.with_lock():
+            s14 = st.load_state()
+            # 다른 머신이 적은 막힘이 공유 저장소에서 합쳐진 상태(합치기 자체는 [18]·[37] 이 본다)
+            st.mark_scoped_blocked(s14, "D", "Fable", now + 3 * 3600)
+            st.save_state(s14)
+        sp.tend(claude_pool.PREEMPT_PCT)
+        check("다음 3분 점검에서 그 창만 자리 계정으로 옮긴다", holds(8122) == sp.slot_current(st.load_state(), "Fable")
+              and holds(8122) != "D", holds(8122))
+        usage["D"] = u(30, 10, now + 5 * 86400)
+
+        # (15) 같은 창 자격 파일을 여러 곳이 동시에 써도 반쯤 쓴 파일이 안 생긴다(임시 파일 이름이 겹치지 않음)
+        import threading
+        target = tmp / "race" / ".credentials.json"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        sp._write_atomic(target, json.dumps(cred("A")))
+        bad, wfail, stop = [], [], threading.Event()
+
+        def writer(label):
+            for _ in range(150):
+                try:
+                    sp._write_atomic(target, json.dumps(cred(label)))
+                except OSError:
+                    wfail.append(1)   # 읽는 쪽이 열고 있으면 바꾸기가 거절될 수 있다(다음 회차에 다시 맞춘다)
+
+        def reader():
+            while not stop.is_set():
+                try:
+                    json.loads(target.read_text(encoding="utf-8"))
+                except OSError:
+                    pass
+                except ValueError:
+                    bad.append(1)
+        th = [threading.Thread(target=writer, args=(l,)) for l in ("A", "B", "D")]
+        rd = threading.Thread(target=reader)
+        rd.start()
+        for t in th:
+            t.start()
+        for t in th:
+            t.join()
+        stop.set()
+        rd.join()
+        left = list(target.parent.glob("*.swap"))
+        check("동시에 써도 읽는 쪽이 깨진 자격을 본 적이 없다", not bad, f"깨짐 {len(bad)}번, 바꾸기 거절 {len(wfail)}번")
+        check("임시 파일이 남지 않는다(거절된 것 제외)", len(left) <= len(wfail), [p.name for p in left])
+        for p in left:
+            try:
+                p.unlink()
+            except OSError:
+                pass
+
         # ── (9) 상태줄·사용량 조회가 창이 쥔 계정을 본다 ───────────────────────────────────────────────
         import importlib.util
         fake_home = tmp / "fakehome"
@@ -5045,7 +5198,7 @@ def case_window_keeps_account(tmp):
          claude_pool._spawn_slot_ensure) = real
         os.environ["AIROTATOR_NO_SLOTS"] = "1"
         os.environ.pop("CLAUDE_CONFIG_DIR", None)
-        for k in ("8101", "8102", "8103", "8104", "8105", "8106", "8111", "8112"):
+        for k in ("8101", "8102", "8103", "8104", "8105", "8106", "8111", "8112", "8121", "8122"):
             claude_pool.release_session(k)
 
 
