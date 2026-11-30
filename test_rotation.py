@@ -5067,6 +5067,7 @@ def case_window_keeps_account(tmp):
             s13 = st.load_state()
             s13["scoped_blocked"], s13["blocked"], s13["usage_seen"] = {}, {}, {}
             sp.switch(s13, "Fable", "B", "시험")
+            sp.switch(s13, "Opus", "D", "시험")   # B 가 다른 칸의 자리 계정이 아니게
             st.save_state(s13)
         alive.add("8121"); starts["8121"] = 421.0
         sp.prepare_window(8121, "Fable", reclaim=False)
@@ -5090,11 +5091,55 @@ def case_window_keeps_account(tmp):
                 uc, "last_error", "자격 만료, 갱신도 실패(재발급 열쇠 없음 또는 만료(1년 토큰이 거절됨, setup_token.py 로 다시 발급))"),
                 fr(b, l))[2]
             sp._check_window_accounts(claude_pool.PREEMPT_PCT)
-            check("로그인 거절이면 그 창을 자리 계정 A 로 옮긴다", holds(8121) == "A", holds(8121))
+            check("첫 거절은 기록만 한다(잠깐 난 401 로 창을 안 옮긴다)", holds(8121) == "B"
+                  and not st.is_blocked(st.load_state(), "B")
+                  and "B" in (st.load_state().get("win_login_reject") or {}), holds(8121))
+            sp._check_window_accounts(claude_pool.PREEMPT_PCT)
+            check("다음 확인에서도 거절이면 그 창을 자리 계정 A 로 옮긴다", holds(8121) == "A", holds(8121))
             s13 = st.load_state()
             check("거절된 B 는 이 기계에서만 잠깐 막힌다", st.is_blocked(s13, "B")
                   and float(s13["blocked"]["B"]) <= time.time() + sp.WIN_DEAD_HOLD + 5, s13.get("blocked"))
-            check("기록에 거절과 옮김이 남는다", "로그인이 거절됐다" in logged() and "창 8121" in logged())
+            check("기록에 거절과 옮김이 남는다", "두 번 연속 거절됐다" in logged() and "창 8121" in logged())
+            # 검수 지적: 잠깐 실패(다른 곳에서 갱신 중)·다른 칸의 자리 계정은 막지 않는다
+            with st.with_lock():
+                s13 = st.load_state()
+                s13["blocked"] = {}
+                s13.pop("win_login_reject", None)
+                sp.switch(s13, "Fable", "B", "시험")
+                st.save_state(s13)
+            alive.add("8123"); starts["8123"] = 423.0
+            sp.prepare_window(8123, "Fable", reclaim=False)          # 8123 은 B
+            claim(8123, "claude-fable-5-2", launch=True)
+            with st.with_lock():
+                s13 = st.load_state()
+                sp.switch(s13, "Fable", "A", "시험")
+                sp.sync_windows(s13)
+                st.save_state(s13)
+            sp._read_usage = lambda b, l: (setattr(uc, "last_status", 401), setattr(
+                uc, "last_error", "자격 만료, 갱신도 실패(다른 곳에서 갱신 중)"), fr(b, l))[2]
+            for _ in range(2):
+                sp._check_window_accounts(claude_pool.PREEMPT_PCT)
+            check("잠깐 실패(다른 곳에서 갱신 중)는 두 번이어도 안 막는다", holds(8123) == "B"
+                  and not st.is_blocked(st.load_state(), "B"), holds(8123))
+            with st.with_lock():
+                s13 = st.load_state()
+                sp.switch(s13, "Opus", "B", "시험")   # B 가 Opus 칸의 자리 계정이다
+                st.save_state(s13)
+            sp._read_usage = lambda b, l: (setattr(uc, "last_status", 401), setattr(
+                uc, "last_error", "자격 만료, 갱신도 실패(재발급 열쇠 없음 또는 만료(1년 토큰이 거절됨))"), fr(b, l))[2]
+            for _ in range(2):
+                sp._check_window_accounts(claude_pool.PREEMPT_PCT)
+            check("다른 칸의 자리 계정이면 그 칸 확인에 맡기고 안 막는다", holds(8123) == "B"
+                  and not st.is_blocked(st.load_state(), "B"), holds(8123))
+            with st.with_lock():
+                s13 = st.load_state()
+                sp.switch(s13, "Opus", "D", "시험")
+                s13["win_login_reject"] = {"B": time.time()}
+                st.save_state(s13)
+            usage["B"] = u(30, 10, now + 5 * 86400)
+            sp._read_usage = fr
+            sp._check_window_accounts(claude_pool.PREEMPT_PCT)
+            check("다시 읽히면 거절 기록을 지운다", "B" not in (st.load_state().get("win_login_reject") or {}))
         finally:
             sp._read_usage = fr
             uc.last_status, uc.last_error = real_status, real_err
@@ -5160,7 +5205,7 @@ def case_window_keeps_account(tmp):
         rd.join()
         left = list(target.parent.glob("*.swap"))
         check("동시에 써도 읽는 쪽이 깨진 자격을 본 적이 없다", not bad, f"깨짐 {len(bad)}번, 바꾸기 거절 {len(wfail)}번")
-        check("임시 파일이 남지 않는다(거절된 것 제외)", len(left) <= len(wfail), [p.name for p in left])
+        check("바꾸기가 거절돼도 임시 파일(자격 사본)이 남지 않는다", not left, [p.name for p in left])
         for p in left:
             try:
                 p.unlink()
@@ -5198,7 +5243,7 @@ def case_window_keeps_account(tmp):
          claude_pool._spawn_slot_ensure) = real
         os.environ["AIROTATOR_NO_SLOTS"] = "1"
         os.environ.pop("CLAUDE_CONFIG_DIR", None)
-        for k in ("8101", "8102", "8103", "8104", "8105", "8106", "8111", "8112", "8121", "8122"):
+        for k in ("8101", "8102", "8103", "8104", "8105", "8106", "8111", "8112", "8121", "8122", "8123"):
             claude_pool.release_session(k)
 
 

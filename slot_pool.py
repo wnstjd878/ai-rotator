@@ -455,10 +455,18 @@ def _write_atomic(dst: Path, text: str) -> None:
     # 임시 파일 이름을 프로세스마다 다르게 둔다. 상태줄·3분 점검·cc 가 같은 창 폴더를 동시에 쓰면 같은 ".swap" 을
     # 서로 덮어 반쯤 쓴 자격이 옮겨질 수 있다(잠금 밖 호출이 새로 생겨도 깨지지 않게)
     tmp = dst.with_name(f"{dst.name}.{os.getpid()}.{threading.get_ident()}.swap")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        fh.write(text)
-    os.replace(tmp, dst)
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.replace(tmp, dst)
+    except OSError:
+        # 대상 파일을 다른 프로그램이 쥐고 있으면 바꾸기가 거절된다. 자격 사본이 남지 않게 지운다(다음 회차에 다시 맞춘다)
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
 
 
 def _fill_win_dir(d: Path, seed: Path) -> None:
@@ -703,13 +711,14 @@ def _check_window_accounts(threshold: float) -> list:
     except Exception:
         return []
     want = {}
+    seated = {slot_current(state, b) for b in BUCKETS}
     for d, held, model, slot in window_accounts(state):
         if held == slot_current(state, slot):
             continue
         want.setdefault(held, set()).add(model)
     if not want:
         return []
-    got, dead = {}, {}
+    got, dead, got_bucket = {}, {}, {}
     for label, models in want.items():
         b = next((x for x in sorted(models) if label in stored_labels(x)), None) \
             or next((x for x in BUCKETS if label in stored_labels(x)), None)
@@ -718,22 +727,43 @@ def _check_window_accounts(threshold: float) -> list:
         u = _read_usage(b, label)
         if not u:
             why = str(getattr(usage_check, "last_error", None) or "")
-            if getattr(usage_check, "last_status", None) == 401 or any(w in why for w in _LOGIN_DEAD):
+            if label not in seated and "갱신도 실패" in why and any(w in why for w in _LOGIN_DEAD):
                 # 창이 쥔 계정의 로그인이 거절됐다. 그대로 두면 그 창은 Login expired 로 멈춘 채 아무도 안 옮긴다
-                # (자리 계정이 아니라 ensure 도 안 본다). 옮기면 생각 기록 경고 하나로 끝난다(2026-11-30 실창 확인)
+                # (자리 계정이 아니라 ensure 도 안 본다). 옮기면 생각 기록 경고 하나로 끝난다(2026-11-30 실창 확인).
+                # 다른 칸의 자리 계정이면 그 칸의 ensure 가 본다(창이 스스로 열쇠를 갱신 중이라 저장본만 낡았을 수 있다).
+                # 잠깐 실패(다른 곳에서 갱신 중·통신 실패)는 _LOGIN_DEAD 에 없어 여기 안 걸린다(검수 지적)
                 dead[label] = (b, why)
             log(f"창 계정 확인: '{label}' 사용량을 못 읽었다(사유={why or None}). 기록으로 판단한다")
             continue
         got[label] = (u, models)
-    if not got and not dead:
+        got_bucket[label] = b
+    if not got and not dead and not (state.get("win_login_reject") or {}):
         return []
     done = []
     with st.with_lock():
         state = st.load_state()
+        rej = dict(state.get("win_login_reject") or {})
+        now = time.time()
         for label, (b, why) in dead.items():
-            st.mark_blocked_local(state, label, time.time() + WIN_DEAD_HOLD, "창이 쥔 계정 로그인 거절")
-            log(f"창 계정 확인: 창이 쥔 '{label}' 의 로그인이 거절됐다. {int(WIN_DEAD_HOLD // 60)}분 막고 그 창들을 자리 계정으로 옮긴다")
-            _login_alert(b, label, why if "갱신도 실패" in why else f"자격 만료, 갱신도 실패({why or '로그인 거절'})")
+            first = float(rej.get(label) or 0)
+            if not first or now - first > WIN_DEAD_HOLD:
+                # 한 번 거절은 기록만 한다. 다음 회차(3분 뒤)에도 거절이면 그때 막고 옮긴다(잠깐 난 401 로 창을 안 옮긴다)
+                rej[label] = now
+                log(f"창 계정 확인: 창이 쥔 '{label}' 의 로그인이 거절됐다. 다음 확인에서도 거절이면 그 창들을 옮긴다")
+                continue
+            st.mark_blocked_local(state, label, now + WIN_DEAD_HOLD, "창이 쥔 계정 로그인 거절")
+            log(f"창 계정 확인: 창이 쥔 '{label}' 의 로그인이 두 번 연속 거절됐다. {int(WIN_DEAD_HOLD // 60)}분 막고 그 창들을 자리 계정으로 옮긴다")
+            _login_alert(b, label, why)
+        for label in list(rej):
+            if label in got:
+                rej.pop(label, None)
+                _login_alert(got_bucket.get(label), label, None)   # 다시 읽히면 로그인 알림을 지운다(검수 지적)
+            elif now - float(rej[label] or 0) > 2 * WIN_DEAD_HOLD:
+                rej.pop(label, None)
+        if rej:
+            state["win_login_reject"] = rej
+        else:
+            state.pop("win_login_reject", None)
         for label, (u, models) in got.items():
             st.note_weekly_reset(state, label, u.get("weekly_reset"))
             st.note_usage(state, label, u)
