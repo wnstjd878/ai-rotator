@@ -46,7 +46,9 @@ def audit():
         # 점검 대상에서 통째로 제외한다 — 안 그러면 저장본 없음이 dead 로 집계돼
         # 아침 점검이 매일 "죽음 C, relogin 필요" 를 보낸다(2026-08-18 C 해지).
         # 재구독하면 retired 를 지우고 save_account.py 로 저장하면 점검이 되살아난다.
-        retired = [x["label"] for x in accounts if x.get("label") and x.get("retired")]
+        # retire_at(해지 예약, 그 시각부터 뺌)도 같은 기준으로 본다. 기준은 pool_state.is_retired 한 벌.
+        import pool_state as _st
+        retired = [x["label"] for x in accounts if x.get("label") and _st.is_retired(x)]
     except Exception:
         labels = sorted(f.stem for f in sa.CREDS_DIR.glob("*.json"))
         retired = []

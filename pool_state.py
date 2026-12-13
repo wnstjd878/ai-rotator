@@ -238,7 +238,31 @@ def retired_labels() -> list[str]:
     creds_audit 는 점검에서 빼고, status_text 는 목록 표시에서 뺀다.
     재구독하면 retired 를 지우고 save_account.py 로 저장해 되살린다.
     """
-    return [str(a["label"]).strip() for a in load_accounts() if a.get("retired")]
+    return [str(a["label"]).strip() for a in load_accounts() if is_retired(a)]
+
+
+def is_retired(account: dict, now: float | None = None) -> bool:
+    """해지해 뺀 계정인지. "retired": true 이거나 "retire_at" 시각이 지났으면 뺀다.
+
+    retire_at 은 해지를 미리 눌러 둔 계정용이다(결제된 기간 끝까지는 쓰고 그 뒤부터 뺀다).
+    값은 그 머신 시각 기준 "2026-12-26" 또는 "2026-12-26T00:00". 못 읽는 값이면 빼지 않는다
+    (잘못 빼면 멀쩡한 계정이 논다. 안 빼면 거절받고 막힐 뿐이다).
+    재구독하면 retired·retire_at 을 지운다.
+    """
+    if not isinstance(account, dict):
+        return False
+    if account.get("retired"):
+        return True
+    raw = str(account.get("retire_at") or "").strip()
+    if not raw:
+        return False
+    try:
+        from datetime import datetime
+
+        at = datetime.fromisoformat(raw).timestamp()
+    except (ValueError, OverflowError, OSError):
+        return False
+    return (time.time() if now is None else now) >= at
 
 
 SAVED_LABELS_FN = None  # 제공자가 "쓸 수 있는 계정"을 다르게 판단할 때 끼우는 자리

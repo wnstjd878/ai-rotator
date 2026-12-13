@@ -2117,6 +2117,27 @@ def case_scoped_exhausted_message(tmp):
     check("해지 표시를 지우면 다시 후보가 된다",
           st.pick_next(st.prune_blocked(dict(state), now=later), bucket="Fable", now=later) == "A")
 
+    # 해지 예약(retire_at): 결제된 기간 끝까지는 쓰고 그 시각부터 뺀다(2026-12-14 E 해지).
+    from datetime import datetime as _dt
+    at = _dt(2026, 12, 26).timestamp()
+    acc = {"label": "A", "retire_at": "2026-12-26"}
+    check("해지 예약 시각 전에는 빼지 않는다", st.is_retired(acc, now=at - 1) is False)
+    check("해지 예약 시각부터 뺀다", st.is_retired(acc, now=at) is True)
+    check("시각까지 적은 값도 읽는다",
+          st.is_retired({"label": "A", "retire_at": "2026-12-26T00:00"}, now=at) is True)
+    check("못 읽는 값이면 빼지 않는다",
+          st.is_retired({"label": "A", "retire_at": "12월 26일"}, now=at + 9e9) is False)
+    (Path(tmp) / "accounts.json").write_text(json.dumps(
+        [{"label": "A", "retire_at": "2000-01-01"}, {"label": "B"}]), encoding="utf-8")
+    check("예약 시각이 지난 계정은 후보에서 빠진다",
+          "A" not in st.usable_labels() and st.retired_labels() == ["A"], st.usable_labels())
+    (Path(tmp) / "accounts.json").write_text(json.dumps(
+        [{"label": "A", "retire_at": "2999-01-01"}, {"label": "B"}]), encoding="utf-8")
+    check("예약 시각 전인 계정은 후보에 남는다",
+          "A" in st.usable_labels() and st.retired_labels() == [], st.usable_labels())
+    (Path(tmp) / "accounts.json").write_text(json.dumps(
+        [{"label": x} for x in ("A", "B")]), encoding="utf-8")
+
     # 칸만 막힌 소진은 blocked 가 늘 비어 있다. 그때 알림 표시를 지우면 봇 호출마다
     # 같은 알림이 나간다(공유가 꺼진 머신).
     state = st.load_state()
