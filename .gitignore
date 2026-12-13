@@ -55,3 +55,4 @@ _open_*.cmd
 reset_credits.json
 reset_credits.lock
 reset_credits.tmp
+accounts.json.bak-*
