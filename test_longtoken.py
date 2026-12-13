@@ -90,6 +90,9 @@ try:
     check("1년 토큰 한도(429)도 살아 있음", bc.long_lived_verdict(cr, w).startswith("살아 있음"))
     cr.header_usage = lambda t, timeout=30: (401, None)
     check("1년 토큰 401 이면 죽음", bc.long_lived_verdict(cr, w).startswith("죽음"))
+    cr.header_usage = lambda t, timeout=30: (403, None)
+    v403 = bc.long_lived_verdict(cr, w)
+    check("403 은 재발급 안내 없이 판정 불가(조직 접근 차단일 수 있다)", v403.startswith("판정 불가") and "setup_token" not in v403)
     cr.header_usage = lambda t, timeout=30: (0, None)
     check("연결 실패는 판정 불가", bc.long_lived_verdict(cr, w).startswith("판정 불가"))
 finally:

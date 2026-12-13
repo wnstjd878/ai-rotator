@@ -133,8 +133,11 @@ def long_lived_verdict(cr, store: Path):
         return "살아 있음(1년 토큰, 호출 정상)"
     if st == 429:
         return "살아 있음(1년 토큰, 지금은 한도 상태)"
-    if st in (401, 403):
-        return "죽음 — 재로그인 필요 (1년 토큰이 거절됨 HTTP %d, setup_token.py 로 다시 발급)" % st
+    if st == 401:
+        return "죽음 — 재로그인 필요 (1년 토큰이 거절됨 HTTP 401, setup_token.py 로 다시 발급)"
+    if st == 403:
+        # 403 은 조직이 구독 접근을 끈 경우에도 난다. 다시 발급해도 안 풀리므로 재발급을 안내하지 않는다(코덱스 2026-12-14)
+        return "판정 불가 (HTTP 403 권한 거절, 계정·조직의 구독 접근 상태부터 확인)"
     return "판정 불가 (1년 토큰 시험 호출 상태 %s)" % st
 
 
