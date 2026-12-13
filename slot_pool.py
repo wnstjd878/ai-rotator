@@ -885,6 +885,17 @@ def _merge3(base, mine, latest):
     return out
 
 
+def _load_strict(path: Path) -> dict:
+    """설정 파일을 사전으로 읽는다. 못 읽거나(다른 프로그램이 쥠) 깨졌거나 사전이 아니면 OSError."""
+    try:
+        obj = json.loads(path.read_text(encoding="utf-8"))
+    except ValueError as e:
+        raise OSError(f"{path.name} 을 해석하지 못함({type(e).__name__})") from e
+    if not isinstance(obj, dict):
+        raise OSError(f"{path.name} 이 설정 꼴이 아님")
+    return obj
+
+
 def _merge_cfg_back(src: Path, base_path: Path, dst: Path) -> bool:
     """창의 .claude.json 에서 켠 뒤 바뀐 것만 자리 폴더 설정에 합친다. 썼으면 True.
 
@@ -892,7 +903,11 @@ def _merge_cfg_back(src: Path, base_path: Path, dst: Path) -> bool:
     (계정 교체 잠금은 다시 못 잡는다: 창 치우기가 그 잠금 안에서도 불린다). 켤 때 사본이 없는 옛 창은
     창에 있는 값을 전부 바뀐 것으로 본다(그래도 자리에만 있는 키는 남는다). 계정 표시는 자리 것 그대로.
     """
-    mine = _load(src)
+    text = src.read_text(encoding="utf-8")   # 못 읽으면 OSError: 부르는 쪽이 창 폴더를 남기고 다음 정리 때 다시 한다
+    try:
+        mine = json.loads(text)
+    except ValueError:
+        return False   # 창의 설정이 깨졌다. 돌려놓을 것이 없다(남겨 봐야 다음에도 못 읽는다)
     if not isinstance(mine, dict):
         return False
     base = _load(base_path)
@@ -918,8 +933,10 @@ def _merge_cfg_back(src: Path, base_path: Path, dst: Path) -> bool:
                 break   # 못 잡아도 합치기는 한다(통째 덮기보다 낫다)
             time.sleep(0.05)
     try:
-        latest = _load(dst)
-        out = _merge3(base, mine, latest if isinstance(latest, dict) else {})
+        # 자리 설정이 "없다" 와 "지금 못 읽는다" 를 가른다. 못 읽은 것을 빈 설정으로 보고 쓰면 이 창이 바꾼 값만
+        # 남고 나머지 설정이 전부 사라진다(코덱스 검수 2026-12-14: PermissionError 로 재현)
+        latest = _load_strict(dst) if dst.exists() else {}
+        out = _merge3(base, mine, latest)
         _write_atomic(dst, json.dumps(out))
         return True
     finally:
@@ -956,6 +973,7 @@ def close_window(pid) -> bool:
         return False
     meta = _load(d / WIN_SEED_FILE) or {}
     keep_why = ""   # 설정·기록을 자리 폴더로 못 돌려놓은 까닭. 있으면 창 폴더를 안 치운다
+    seed_file_ok = bool(meta.get("seed"))   # .seed 가 제대로 있을 때만 옮긴 위치를 거기 적는다
     seed = Path(meta["seed"]) if meta.get("seed") else None
     if seed is None or not seed.is_dir():
         b = win_slot(d)
@@ -978,15 +996,24 @@ def close_window(pid) -> bool:
                 keep_why = keep_why or f"{name} 을 자리 폴더로 못 돌려놓음({type(e).__name__})"
         src, dst = d / "history.jsonl", seed / "history.jsonl"
         try:
+            moved_to = None   # 여기까지는 자리로 옮겼다(창 기록 파일 안의 위치)
             if src.exists() and not dst.exists():
                 shutil.copy2(src, dst)   # 자리에 기록 파일이 없던 때 켠 창: 창의 기록이 곧 전부다
+                moved_to = src.stat().st_size
             elif src.exists() and not os.path.samefile(src, dst):
+                start = int(meta.get("history") or 0)
                 with open(src, "rb") as f:   # 묶음이 끊겼다(claude 가 새 파일로 바꿔 씀). 덧붙은 만큼만 옮긴다
-                    f.seek(int(meta.get("history") or 0))
+                    f.seek(start)
                     tail = f.read()
                 if tail:
                     with open(dst, "ab") as f:
                         f.write(tail)
+                    moved_to = start + len(tail)
+            if moved_to is not None and seed_file_ok:
+                # 다른 까닭으로 폴더가 남아 다음 정리가 다시 돌 때 같은 줄을 또 덧붙이지 않게 옮긴 위치를 적어 둔다
+                # (코덱스 검수 2026-12-14: 설정 복사만 실패한 뒤 재시도하면 기록이 두 번 들어갔다)
+                meta["history"] = moved_to
+                _write_atomic(d / WIN_SEED_FILE, json.dumps(meta))
         except OSError as e:
             keep_why = keep_why or f"입력 기록을 자리 폴더로 못 옮김({type(e).__name__})"   # 창의 기록 사본을 지우지 않는다
     elif (d / "history.jsonl").exists():

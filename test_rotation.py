@@ -5696,6 +5696,43 @@ def case_slot_window_dirs(tmp):
               sp.close_window(7215) and not d5.exists()
               and "P9" in (sp._load(seat / ".claude.json") or {}).get("projects", {}))
         alive.discard("7215")
+        # (f-1) 자리 설정을 잠깐 못 읽으면(다른 프로그램이 쥠) 빈 설정으로 보고 덮지 않는다. 그리고 그렇게 폴더가 남아
+        #       정리가 다시 돌아도 이미 옮긴 입력 기록을 또 덧붙이지 않는다
+        alive.add("7216"); starts["7216"] = 100.0
+        sp.prepare_window(7216, "Opus", reclaim=False)
+        d6 = sp.win_dir(7216)
+        cfg6 = sp._load(d6 / ".claude.json")
+        cfg6["projects"]["P10"] = {"allowed": ["q"]}
+        (d6 / ".claude.json").write_text(json.dumps(cfg6), encoding="utf-8")
+        before_seat = (seat / ".claude.json").read_text(encoding="utf-8")
+        hist_seat = seat / "history.jsonl"
+        base_len = hist_seat.stat().st_size
+        (d6 / "history.jsonl").unlink()                       # claude 가 새 파일로 바꿔 쓴 꼴
+        (d6 / "history.jsonl").write_bytes(hist_seat.read_bytes() + "한 번만 줄\n".encode("utf-8"))
+        real_strict = sp._load_strict
+
+        def locked(path):
+            if Path(path).parent == seat:
+                raise PermissionError("다른 프로그램이 쥐고 있음")
+            return real_strict(path)
+
+        sp._load_strict = locked
+        try:
+            closed6 = sp.close_window(7216)
+        finally:
+            sp._load_strict = real_strict
+        check("자리 설정을 못 읽으면 덮지 않고 창 폴더를 남긴다",
+              closed6 is False and (seat / ".claude.json").read_text(encoding="utf-8") == before_seat
+              and "P10" in (sp._load(d6 / ".claude.json") or {}).get("projects", {}), closed6)
+        check("그 정리에서 입력 기록은 이미 옮겨졌다",
+              hist_seat.read_text(encoding="utf-8").count("한 번만 줄") == 1 and hist_seat.stat().st_size > base_len)
+        check("다시 정리하면 설정이 합쳐지고 폴더를 치운다",
+              sp.close_window(7216) and not d6.exists()
+              and {"P9", "P10"} <= set((sp._load(seat / ".claude.json") or {}).get("projects", {})))
+        check("다시 정리해도 같은 입력 기록이 두 번 들어가지 않는다",
+              hist_seat.read_text(encoding="utf-8").count("한 번만 줄") == 1,
+              hist_seat.read_text(encoding="utf-8").count("한 번만 줄"))
+        alive.discard("7216")
         # (g) 마지막 수단으로 앉힌 계정의 99% 기준은 미리 넘김(97)에만. 켜기 전·끝난 뒤 확인(100)은 100 그대로
         s6 = {"slots": {"Opus": {"current": "C", "last_resort": "C"}}}
         check("마지막 수단 계정: 미리 넘김 97 → 99", sp._hold_threshold(s6, "Opus", "C", 97.0) == sp.LAST_RESORT_HOLD)
