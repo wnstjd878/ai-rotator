@@ -104,10 +104,18 @@ while ($true) {
             if ($slotDir) {
                 if ($sureLimit) { python $POOL --slot-next --window $PID @runArgs | Out-Null }
                 else { python $POOL --slot-next --window $PID --unsure @runArgs | Out-Null }
-                if ($LASTEXITCODE -eq 1 -or $LASTEXITCODE -eq 2) {
-                    # 갈아탈 계정이 없거나 자격 옮기기가 실패했다. 같은 계정으로 되켜 봐야 같은 한도 화면만 되풀이한다.
-                    Write-Host "[자동순환] 지금 쓸 수 있는 계정이 없어 다시 켜지 않습니다. 계정 상태를 확인하세요 (cs)." -ForegroundColor Red
-                    break
+                $nextRc = $LASTEXITCODE
+                if ($nextRc -eq 1 -or $nextRc -eq 2) {
+                    # 갈아탈 계정이 없거나(2) 자격 옮기기가 실패했다(1). 같은 계정으로 되켜 봐야 같은 한도 화면만 되풀이한다.
+                    # 다만 모델을 순환기가 골랐고 그 모델이 계정 전부에서 바닥난 것이면(2) 다른 모델(Fable → opus[1m])로는
+                    # 켤 수 있다. 다음 바퀴 맨 위가 모델과 창 폴더를 다시 잡으므로, 고를 모델이 바뀔 때만 이어 간다.
+                    $alt = $null
+                    if ($nextRc -eq 2 -and -not $userModel) { $alt = (python $POOL --launch-model | Out-String).Trim() }
+                    if (-not ($alt -and $alt -ne $launchModel)) {
+                        Write-Host "[자동순환] 지금 쓸 수 있는 계정이 없어 다시 켜지 않습니다. 계정 상태를 확인하세요 (cs)." -ForegroundColor Red
+                        break
+                    }
+                    Write-Host "[자동순환] 이 모델은 계정 전부에서 바닥나 $alt 로 다시 켭니다." -ForegroundColor Yellow
                 }
             } else { python $POOL --next @runArgs }
         }

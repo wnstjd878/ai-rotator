@@ -703,11 +703,16 @@ def mark_ended(label: str, bucket: str, confirmed: bool = True) -> bool:
     with st.with_lock():
         state = st.load_state()
         if not (st.is_blocked(state, label=label) or st.is_scoped_blocked(state, label, bucket)):
+            # 못 읽었으니 어느 한도(5시간·주간·모델)인지 모른다. 주간 초기화까지 막으면 5시간 한도로 끝난 계정이
+            # 며칠 논다(코덱스 검수 2026-12-14). 쉬는 시간만큼만 막고, 주간 초기화가 그보다 이르면 그때까지만.
+            # 그 뒤에도 바닥이면 다음 확인이 실제 시각으로 다시 적는다
+            until = time.time() + limit_detect.DEFAULT_COOLDOWN
             r = (state.get("weekly_reset") or {}).get(label)
             try:
-                until = float(r) if r and float(r) > time.time() else time.time() + limit_detect.DEFAULT_COOLDOWN
+                if r and time.time() < float(r) < until:
+                    until = float(r)
             except (TypeError, ValueError):
-                until = time.time() + limit_detect.DEFAULT_COOLDOWN
+                pass
             st.mark_scoped_blocked(state, label, bucket, until)
             log(f"'{label}' 의 {bucket} 칸: 창이 한도로 끝났고 사용량을 못 읽어 막힘으로 적는다(같은 계정 창도 옮긴다)")
         sync_windows(state)
@@ -950,7 +955,7 @@ def close_window(pid) -> bool:
     if not d.is_dir() or win_of_dir(d) is None:
         return False
     meta = _load(d / WIN_SEED_FILE) or {}
-    keep_history = False
+    keep_why = ""   # 설정·기록을 자리 폴더로 못 돌려놓은 까닭. 있으면 창 폴더를 안 치운다
     seed = Path(meta["seed"]) if meta.get("seed") else None
     if seed is None or not seed.is_dir():
         b = win_slot(d)
@@ -967,8 +972,10 @@ def close_window(pid) -> bool:
                     continue
                 if src.exists() and (not dst.exists() or src.stat().st_mtime > dst.stat().st_mtime + 1):
                     shutil.copy2(src, dst)
-            except OSError:
-                pass
+            except OSError as e:
+                # 다른 프로그램이 자리 파일을 쥐고 있으면 바꾸기가 거절된다. 그대로 지우면 창에서 바꾼 설정이
+                # 사라지므로 폴더를 남기고 다음 정리 때 다시 한다(코덱스 검수 2026-12-14)
+                keep_why = keep_why or f"{name} 을 자리 폴더로 못 돌려놓음({type(e).__name__})"
         src, dst = d / "history.jsonl", seed / "history.jsonl"
         try:
             if src.exists() and not dst.exists():
@@ -980,13 +987,13 @@ def close_window(pid) -> bool:
                 if tail:
                     with open(dst, "ab") as f:
                         f.write(tail)
-        except OSError:
-            keep_history = True   # 못 옮겼다. 창의 기록 사본을 지우지 않는다
+        except OSError as e:
+            keep_why = keep_why or f"입력 기록을 자리 폴더로 못 옮김({type(e).__name__})"   # 창의 기록 사본을 지우지 않는다
     elif (d / "history.jsonl").exists():
-        keep_history = True       # 돌려놓을 자리 폴더를 못 찾았다
-    if keep_history:
+        keep_why = "돌려놓을 자리 폴더를 못 찾음"
+    if keep_why:
         # 아무것도 지우지 않고 둔다(.seed 를 지우면 다음 정리가 돌려놓을 곳을 못 찾는다). 다음 정리 때 다시 해 본다
-        log(f"창 {pid}: 입력 기록을 자리 폴더로 못 옮겨 창 폴더를 그대로 둔다({d})")
+        log(f"창 {pid}: {keep_why}. 창 폴더를 그대로 둔다({d})")
         return False
     left = False
     for p in list(d.iterdir()):
@@ -1116,7 +1123,14 @@ def _read_usage(bucket: str, label: str):
     store = store_path(bucket, label)
     lv = _load(live_path(bucket))
     in_use = lv is not None and sa._obj_fingerprint(lv) == sa._obj_fingerprint(_load(store))
-    return usage_check.get_usage_for(store, is_current=False, allow_refresh=not in_use)
+    # 잠금 밖 미리 읽기(_prefetch) 중에는 재발급하지 않는다. "꽂혀 있나" 를 본 뒤 조회가 끝나기 전에 그 계정이
+    # 새 창에 꽂히면, 401 뒤 재발급이 방금 켜진 창의 열쇠를 폐기한다(코덱스 검수 2026-12-14).
+    # 재발급이 필요하면 잠금 안의 조회(ensure 본문)가 꽂혔는지 다시 보고 한다
+    return usage_check.get_usage_for(store, is_current=False,
+                                     allow_refresh=not in_use and not getattr(_NO_REFRESH, "on", False))
+
+
+_NO_REFRESH = threading.local()   # _prefetch 가 도는 동안만 on=True
 
 
 def sync_creds(bucket: str, label: str | None) -> str:
@@ -1609,13 +1623,14 @@ def _prefetch(bucket: str, threshold: float, force_next: bool) -> None:
     계정 하나만 읽는다(예전과 조회 수가 같다). 지금 계정이 기준에 걸릴 때만 나머지 계정까지 읽는다.
     잠금 없이 상태를 읽기만 하므로 판단이 조금 낡아도 된다. 실제 판단은 잠금 안에서 다시 한다.
     """
+    _NO_REFRESH.on = True
     try:
         state = st.load_state()
         labels = stored_labels(bucket)
         cur = slot_current(state, bucket)
         wanted = slot_buckets(state, bucket)
         if cur in labels and not force_next:
-            thr = LAST_RESORT_HOLD if (_slots(state).get(bucket) or {}).get("last_resort") == cur else threshold
+            thr = _hold_threshold(state, bucket, cur, threshold)
             u = _read_usage(bucket, cur)
             seen = (bucket,) if _held(state, bucket, cur) else wanted
             if u and not any(usage_check.which_limit(u, threshold=thr, bucket=n) for n in seen):
@@ -1634,6 +1649,19 @@ def _prefetch(bucket: str, threshold: float, force_next: bool) -> None:
                 _read_usage(bucket, l)
     except Exception as e:   # 미리 읽기는 덤이다. 실패해도 잠금 안에서 예전처럼 읽는다
         log(f"자리 {bucket}: 미리 읽기 중 오류({type(e).__name__})")
+    finally:
+        _NO_REFRESH.on = False
+
+
+def _hold_threshold(state: dict, bucket: str, cur: str, threshold: float) -> float:
+    """이번 확인에서 자리 계정을 바닥으로 볼 기준. 마지막 수단으로 앉힌 계정은 미리 넘김(97)을 99 로 늦춘다.
+
+    켜기 전·창이 끝난 뒤 확인(100)은 그대로 100 이다. 예전엔 그때도 99 를 써서, 99% 인 계정으로 돌던 창을
+    사람이 닫으면 한도로 끝난 것(3)으로 보고 되켰다(코덱스 검수 2026-12-14).
+    """
+    if (_slots(state).get(bucket) or {}).get("last_resort") == cur:
+        return max(float(threshold), LAST_RESORT_HOLD)
+    return threshold
 
 
 def ensure(bucket: str, threshold: float = 100.0, force_next: bool = False,
@@ -1690,7 +1718,7 @@ def ensure(bucket: str, threshold: float = 100.0, force_next: bool = False,
             else:
                 # 마지막 수단으로 앉힌 계정은 100% 가 돼야 옮긴다(_last_resort 의 표시). 97% 로 재면 왕복한다
                 # 단 100 까지 기다리면 그 계정으로 도는 창들이 먼저 한도 화면에 멈춘다(2026-11-26 A 주간 100%). 99 에서 옮긴다
-                thr = LAST_RESORT_HOLD if (_slots(state).get(bucket) or {}).get("last_resort") == cur else threshold
+                thr = _hold_threshold(state, bucket, cur, threshold)
                 bad, read = _exhausted_kinds(state, cur, bucket, thr, wanted)
                 if _held(state, bucket, cur):
                     # 곧 사라질 한도 먼저로 앉힌 계정이다. 다른 칸이 바닥인 건 알고 옮겼으니 자리 칸만 본다
