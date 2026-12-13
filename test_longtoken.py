@@ -78,5 +78,24 @@ z.write_text(json.dumps(longt), encoding="utf-8")
 sa._write_owner_only(z, longt)
 check("1년 토큰끼리는 덮어쓴다", json.loads(z.read_text(encoding="utf-8")) == longt)
 
+# 생존 판정(burn_check_mac)은 1년 토큰을 재발급 실패로 "죽음" 처리하면 안 된다(2026-11-20~12-14 A~D 오탐).
+import burn_check_mac as bc
+w = Path(d) / "W.json"
+w.write_text(json.dumps(longt), encoding="utf-8")
+orig_hu = cr.header_usage
+try:
+    cr.header_usage = lambda t, timeout=30: (200, {})
+    check("1년 토큰 호출 200 이면 살아 있음", bc.long_lived_verdict(cr, w).startswith("살아 있음"))
+    cr.header_usage = lambda t, timeout=30: (429, {})
+    check("1년 토큰 한도(429)도 살아 있음", bc.long_lived_verdict(cr, w).startswith("살아 있음"))
+    cr.header_usage = lambda t, timeout=30: (401, None)
+    check("1년 토큰 401 이면 죽음", bc.long_lived_verdict(cr, w).startswith("죽음"))
+    cr.header_usage = lambda t, timeout=30: (0, None)
+    check("연결 실패는 판정 불가", bc.long_lived_verdict(cr, w).startswith("판정 불가"))
+finally:
+    cr.header_usage = orig_hu
+w.write_text(json.dumps(regular), encoding="utf-8")
+check("30일 열쇠 저장본은 옛 방식(None)으로 넘긴다", bc.long_lived_verdict(cr, w) is None)
+
 print("전부 통과" if not FAIL else f"실패 {FAIL}건")
 sys.exit(1 if FAIL else 0)

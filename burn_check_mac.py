@@ -119,6 +119,25 @@ def save_refreshed(src: Path, label: str) -> str:
     return "주인 확인 실패(%r) — 저장본 안 덮고 %s 에 보관" % (owner, dst.name)
 
 
+def long_lived_verdict(cr, store: Path):
+    """1년 토큰 저장본이면 출력 1토큰 호출로 생존을 판정한 문장을, 아니면 None 을 돌려준다.
+
+    200·429(한도) = 살아 있음, 401·403 = 죽음, 그 밖(연결 실패 등) = 판정 불가. 값은 출력하지 않는다.
+    """
+    obj = cm.read_json(store)
+    if not (isinstance(obj, dict) and cr.is_long_lived(obj)):
+        return None
+    token = str((obj.get("claudeAiOauth") or {}).get("accessToken") or "")
+    st, _usage = cr.header_usage(token)
+    if st == 200:
+        return "살아 있음(1년 토큰, 호출 정상)"
+    if st == 429:
+        return "살아 있음(1년 토큰, 지금은 한도 상태)"
+    if st in (401, 403):
+        return "죽음 — 재로그인 필요 (1년 토큰이 거절됨 HTTP %d, setup_token.py 로 다시 발급)" % st
+    return "판정 불가 (1년 토큰 시험 호출 상태 %s)" % st
+
+
 def burn_env_mode() -> int:
     """환경변수 열쇠 방식: 저장본의 재발급 열쇠를 실제로 한 번 회전시켜 생존을 본다.
 
@@ -143,6 +162,14 @@ def burn_env_mode() -> int:
             bad += 1
             continue
         before = fp(store)
+        verdict = long_lived_verdict(cr, store)
+        if verdict is not None:
+            # 1년 토큰은 재발급 열쇠가 없어 refresh_file 이 늘 실패한다 → 그걸로 판정하면 살아 있는
+            # 계정도 "죽음" 으로 나온다(2026-11-20~12-14 A~D 오탐). 짧은 호출 한 번으로 본다.
+            print("%s: %s" % (label, verdict))
+            if verdict.startswith("죽음") or verdict.startswith("판정 불가"):
+                bad += 1
+            continue
         if cr.refresh_file(store):  # min_left 없음 = 무조건 새로 받는다(재발급 열쇠가 살았는지가 판정)
             print("%s: 살아 있음(재발급 성공) / 지문 %s → %s" % (label, before, fp(store)))
             continue
