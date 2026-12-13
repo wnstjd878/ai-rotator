@@ -197,6 +197,30 @@ def has_prompt_argument(argv) -> bool:
     return False
 
 
+def _inherit_env_token():
+    """순환기가 띄운 claude 의 자식(끼어드는 스크립트 등)이 다시 claude 를 부를 때 쓰는 보강.
+
+    그 자식에는 GUARD_ENV 는 물려 오는데 출입증(CLAUDE_CODE_OAUTH_TOKEN)은 claude 가 넘기지 않아,
+    그대로 넘기면 아무도 맞추지 않는 낡은 자격 파일로 나가 "OAuth session expired" 로 실패한다
+    (2026-12-13 맥 AI 티 판정 실패). 환경변수 열쇠 방식일 때만 지금 계정 출입증을 넣어 준다.
+    값은 이 프로세스 환경 안에서만 흐른다.
+    """
+    if os.environ.get("CLAUDE_CODE_OAUTH_TOKEN") or os.environ.get("CLAUDE_CONFIG_DIR"):
+        return
+    try:
+        if ROTATOR_DIR not in sys.path:
+            sys.path.insert(0, ROTATOR_DIR)
+        import claude_pool as _cp
+        import pool_state as _st
+        if not _cp.env_token_mode():
+            return
+        tok, _why = _cp._env_token_for(_st.load_state().get("current"))
+        if tok:
+            os.environ["CLAUDE_CODE_OAUTH_TOKEN"] = tok
+    except Exception:
+        pass
+
+
 def main():
     argv = sys.argv[1:]
 
@@ -205,6 +229,8 @@ def main():
                          "install_shim.sh --uninstall 로 되돌리세요.\n")
         return 127
 
+    if os.environ.get(GUARD_ENV) and not os.environ.get(DISABLE_ENV):
+        _inherit_env_token()
     if os.environ.get(GUARD_ENV) or os.environ.get(DISABLE_ENV):
         passthrough(argv)
     if not is_single_shot(argv):

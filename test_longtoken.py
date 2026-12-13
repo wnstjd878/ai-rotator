@@ -97,5 +97,32 @@ finally:
 w.write_text(json.dumps(regular), encoding="utf-8")
 check("30일 열쇠 저장본은 옛 방식(None)으로 넘긴다", bc.long_lived_verdict(cr, w) is None)
 
+# 순환기가 띄운 claude 의 자식이 다시 claude 를 부르면 출입증을 물려받게 한다(2026-12-13 맥 AI 티 판정 실패).
+import claude_pool as cp
+import claude_shim as cs
+saved_env = {k: os.environ.get(k) for k in ("CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CONFIG_DIR")}
+o_mode, o_tok = cp.env_token_mode, cp._env_token_for
+try:
+    for k in saved_env:
+        os.environ.pop(k, None)
+    cp.env_token_mode = lambda: True
+    cp._env_token_for = lambda label: ("tok-test", "ok")
+    cs._inherit_env_token()
+    check("환경변수 열쇠 방식이면 자식 호출에 출입증을 넣는다", os.environ.get("CLAUDE_CODE_OAUTH_TOKEN") == "tok-test")
+    os.environ["CLAUDE_CODE_OAUTH_TOKEN"] = "already"
+    cs._inherit_env_token()
+    check("이미 출입증이 있으면 건드리지 않는다", os.environ.get("CLAUDE_CODE_OAUTH_TOKEN") == "already")
+    os.environ.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
+    cp.env_token_mode = lambda: False
+    cs._inherit_env_token()
+    check("환경변수 열쇠 방식이 아니면 넣지 않는다", os.environ.get("CLAUDE_CODE_OAUTH_TOKEN") is None)
+finally:
+    cp.env_token_mode, cp._env_token_for = o_mode, o_tok
+    for k, v in saved_env.items():
+        if v is None:
+            os.environ.pop(k, None)
+        else:
+            os.environ[k] = v
+
 print("전부 통과" if not FAIL else f"실패 {FAIL}건")
 sys.exit(1 if FAIL else 0)
