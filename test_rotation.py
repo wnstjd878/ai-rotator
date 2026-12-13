@@ -5092,6 +5092,7 @@ def case_window_keeps_account(tmp):
         check("어긋난 화면: 다시 그린 뒤 글이 보이면 Enter", res.get("ok") and redraws and keys[-1] == "\r", (res, keys[-2:]))
 
         # (13) 창이 쥔 계정의 로그인이 거절되면(자리 계정이 아니라 아무도 안 보던 경우) 그 창을 옮긴다
+        prev_no_alert = os.environ.get("AIROTATOR_NO_ALERT")
         os.environ["AIROTATOR_NO_ALERT"] = "1"
         for l in labels:
             usage[l] = u(30, 10, now + 5 * 86400)
@@ -5175,8 +5176,15 @@ def case_window_keeps_account(tmp):
         finally:
             sp._read_usage = fr
             uc.last_status, uc.last_error = real_status, real_err
-            os.environ.pop("AIROTATOR_NO_ALERT", None)
+            # 지우지 않고 되돌린다. 지우면 뒤 시험(case_slot_fresh_switch 의 Opus B 갱신 거절)이 진짜 알림을 띄운다
+            # (2026-12-14 04:05~05:00 AI 오피스에 "Opus B 로그인 거절"이 시험 돌릴 때마다 떴다 사라짐)
+            if prev_no_alert is None:
+                os.environ.pop("AIROTATOR_NO_ALERT", None)
+            else:
+                os.environ["AIROTATOR_NO_ALERT"] = prev_no_alert
         usage["B"] = u(30, 10, now + 5 * 86400)
+        check("(13) 뒤에도 진짜 알림 끄기(AIROTATOR_NO_ALERT)가 그대로다", os.environ.get("AIROTATOR_NO_ALERT") == prev_no_alert,
+              os.environ.get("AIROTATOR_NO_ALERT"))
 
         # (14) 다른 머신이 창이 쥔 계정을 바닥냈다: 이 기계는 못 읽어도(429) 공유된 막힘으로 그 창을 옮긴다
         with st.with_lock():
