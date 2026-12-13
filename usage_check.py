@@ -318,6 +318,22 @@ def scoped_reset(usage: dict | None, bucket: str | None):
     return row.get("reset") if isinstance(row, dict) else None
 
 
+def forget_fail(cred_path) -> bool:
+    """이 자격 파일의 "방금 거절당함" 기억을 지운다. 지웠으면 True.
+
+    기억이 남아 있으면 다음 조회는 통신 없이 실패로 돌아오고 응답 번호도 비어, 부르는 쪽이 재발급을 안 한다.
+    """
+    cache = _cache_load()
+    fkey = _fail_key(cred_path)
+    ent = cache.get(fkey) or {}
+    if ent.pop("fail_until", None) is None:
+        return False
+    ent.pop("fail_why", None)
+    cache[fkey] = ent
+    _cache_save(cache)
+    return True
+
+
 def get_usage_for(cred_path, *, is_current: bool = False,
                   allow_refresh: bool = True) -> dict | None:
     """사용량을 읽는다. 자격이 낡아 거절당하면 계정에 따라 갈래가 다르다.
@@ -367,13 +383,7 @@ def get_usage_for(cred_path, *, is_current: bool = False,
                 # 방금 받은 401 이 실패 기억(_FAIL_MEMO)에 남아 있어 그대로 다시 읽으면 통신 없이 실패로
                 # 돌아온다. 그러면 부르는 쪽은 "못 읽음"으로 보고 새 자격을 자리로 바로 밀어 넣지 않는다
                 # (2026-10-14 08:24, 창이 3분간 폐기된 열쇠를 든 채 Login expired). 새 열쇠라 기억을 지운다.
-                cache = _cache_load()
-                fkey = _fail_key(cred_path)
-                ent = cache.get(fkey) or {}
-                if ent.pop("fail_until", None) is not None:
-                    ent.pop("fail_why", None)
-                    cache[fkey] = ent
-                    _cache_save(cache)
+                forget_fail(cred_path)
                 return get_usage(cred_path)
             why = cred_refresh.last_error
         except Exception as e:

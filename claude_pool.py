@@ -2840,6 +2840,11 @@ def main():
             print(str(slot_pool.slot_dir(bucket)))
             return 0
         rc, path = slot_pool.prepare(bucket, reclaim=(argv[0] == "--slot-prepare"), window_bucket=window_bucket)
+        if own_dir and argv[0] == "--slot-check" and rc == ENSURE_SWITCHED:
+            # 자리 계정은 갈아탔어도 이 창 폴더에 새 자격이 안 들어갔으면 옛 계정으로 되켜진다. --slot-next 와 같이
+            # 창 자격이 자리 자격과 같아진 것을 보고서만 3 을 낸다(코덱스 검수 2026-12-14)
+            if not _move_window_after_ensure(win_pid, bucket, rc, slot_pool.slot_current(st.load_state(), bucket)):
+                return 1
         if path:
             print(path)
         return rc

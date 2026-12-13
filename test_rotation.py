@@ -5733,6 +5733,57 @@ def case_slot_window_dirs(tmp):
               hist_seat.read_text(encoding="utf-8").count("한 번만 줄") == 1,
               hist_seat.read_text(encoding="utf-8").count("한 번만 줄"))
         alive.discard("7216")
+        # (f-2) 되켤 때 같은 창 폴더를 다시 채워도 창의 설정을 자리 것으로 덮지 않는다
+        alive.add("7217"); starts["7217"] = 100.0
+        sp.prepare_window(7217, "Opus", reclaim=False)
+        d7 = sp.win_dir(7217)
+        cfg7 = sp._load(d7 / ".claude.json")
+        cfg7["projects"]["P11"] = {"allowed": ["w"]}
+        (d7 / ".claude.json").write_text(json.dumps(cfg7), encoding="utf-8")
+        newer = time.time() + 600
+        os.utime(seat / ".claude.json", (newer, newer))       # 자리 설정이 더 새것인 꼴
+        sp._fill_win_dir(d7, seat)
+        check("되켤 때 창에서 바꾼 설정이 그대로다",
+              "P11" in (sp._load(d7 / ".claude.json") or {}).get("projects", {}))
+        # (f-3) 묶여 있는 동안 덧붙은 줄은 자리 파일에도 있다. 그 뒤 창 파일이 새 파일로 바뀌어도 두 번 안 넣는다
+        with open(d7 / "history.jsonl", "ab") as f:            # 아직 같은 파일(묶임): 자리에도 들어간다
+            f.write("묶인 동안 줄\n".encode("utf-8"))
+        both = (d7 / "history.jsonl").read_bytes()
+        (d7 / "history.jsonl").unlink()
+        (d7 / "history.jsonl").write_bytes(both + "끊긴 뒤 줄\n".encode("utf-8"))
+        check("닫으면 폴더를 치운다", sp.close_window(7217) and not d7.exists())
+        h7 = hist_seat.read_text(encoding="utf-8")
+        check("묶인 동안 쓴 줄은 한 번만, 끊긴 뒤 쓴 줄도 한 번 들어간다",
+              h7.count("묶인 동안 줄") == 1 and h7.count("끊긴 뒤 줄") == 1,
+              (h7.count("묶인 동안 줄"), h7.count("끊긴 뒤 줄")))
+        alive.discard("7217")
+        # (f-4) 미리 읽기가 만료(401)를 받으면 "방금 거절" 기억을 지운다(잠금 안에서 다시 묻고 재발급할 수 있게)
+        keep_cache, keep_for = uc._CACHE_FILE, uc.get_usage_for
+        uc._CACHE_FILE = Path(tmp) / ".rotator-usage-cache-587.json"
+        store7 = sp.store_path("Opus", "D")
+        forgot = []
+        real_forget = uc.forget_fail
+
+        def expired(path, is_current=False, allow_refresh=True):
+            uc.last_status = 401
+            return None
+
+        try:
+            uc._cache_save({uc._fail_key(store7): {"fail_until": time.time() + 60, "fail_why": "HTTP 401"}})
+            check("거절 기억을 지우면 True, 없으면 False",
+                  uc.forget_fail(store7) is True and uc.forget_fail(store7) is False
+                  and "fail_until" not in (uc._cache_load().get(uc._fail_key(store7)) or {}))
+            uc.get_usage_for = expired
+            uc.forget_fail = lambda path: forgot.append(Path(path).name) or True
+            sp._read_usage = real[9]
+            sp._read_usage("Opus", "D")                       # 평소 조회: 기억을 건드리지 않는다
+            sp._NO_REFRESH.on = True
+            sp._read_usage("Opus", "D")                       # 미리 읽기: 지운다
+        finally:
+            sp._NO_REFRESH.on = False
+            uc.get_usage_for, uc.forget_fail, uc._CACHE_FILE = keep_for, real_forget, keep_cache
+            uc.last_status = None
+        check("미리 읽기에서 받은 만료만 기억을 지운다", forgot == ["D.json"], forgot)
         # (g) 마지막 수단으로 앉힌 계정의 99% 기준은 미리 넘김(97)에만. 켜기 전·끝난 뒤 확인(100)은 100 그대로
         s6 = {"slots": {"Opus": {"current": "C", "last_resort": "C"}}}
         check("마지막 수단 계정: 미리 넘김 97 → 99", sp._hold_threshold(s6, "Opus", "C", 97.0) == sp.LAST_RESORT_HOLD)

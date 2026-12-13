@@ -487,6 +487,11 @@ def _fill_win_dir(d: Path, seed: Path) -> None:
     for name in WIN_COPY:
         src, dst = seed / name, d / name
         try:
+            if name == ".claude.json" and dst.exists():
+                # 창의 설정은 처음 만들 때만 받는다. 되켤 때(모델이 바뀌어 같은 창 폴더를 다시 채울 때) 자리 쪽이
+                # 더 새것이라고 덮으면 창에서 바꾼 설정이 사라지고, 닫을 때 합치는 기준 사본과도 어긋난다
+                # (코덱스 검수 2026-12-14). 창이 바꾼 것은 닫을 때 자리 설정에 합쳐진다
+                continue
             if src.exists() and (not dst.exists() or src.stat().st_mtime > dst.stat().st_mtime + 1):
                 shutil.copy2(src, dst)
         except OSError:
@@ -1006,8 +1011,13 @@ def close_window(pid) -> bool:
                     f.seek(start)
                     tail = f.read()
                 if tail:
-                    with open(dst, "ab") as f:
-                        f.write(tail)
+                    # 묶여 있는 동안 claude 가 덧붙인 줄은 자리 파일에도 이미 있다. 그 뒤 창 쪽 파일이 새 파일로
+                    # 바뀌면 같은 줄을 또 넣게 되므로 자리 파일에 없는 줄만 덧붙인다(코덱스 검수 2026-12-14)
+                    have = set(dst.read_bytes().splitlines())
+                    fresh = [ln for ln in tail.splitlines() if ln.strip() and ln not in have]
+                    if fresh:
+                        with open(dst, "ab") as f:
+                            f.write(b"\n".join(fresh) + b"\n")
                     moved_to = start + len(tail)
             if moved_to is not None and seed_file_ok:
                 # 다른 까닭으로 폴더가 남아 다음 정리가 다시 돌 때 같은 줄을 또 덧붙이지 않게 옮긴 위치를 적어 둔다
@@ -1153,8 +1163,13 @@ def _read_usage(bucket: str, label: str):
     # 잠금 밖 미리 읽기(_prefetch) 중에는 재발급하지 않는다. "꽂혀 있나" 를 본 뒤 조회가 끝나기 전에 그 계정이
     # 새 창에 꽂히면, 401 뒤 재발급이 방금 켜진 창의 열쇠를 폐기한다(코덱스 검수 2026-12-14).
     # 재발급이 필요하면 잠금 안의 조회(ensure 본문)가 꽂혔는지 다시 보고 한다
-    return usage_check.get_usage_for(store, is_current=False,
-                                     allow_refresh=not in_use and not getattr(_NO_REFRESH, "on", False))
+    pre = getattr(_NO_REFRESH, "on", False)
+    u = usage_check.get_usage_for(store, is_current=False, allow_refresh=not in_use and not pre)
+    if pre and u is None and usage_check.last_status == 401:
+        # 미리 읽기가 받은 만료(401)를 60초 기억에 남기면 잠금 안의 조회가 통신 없이 실패로 끝나 재발급을 안 한다
+        # (코덱스 검수 2026-12-14). 기억을 지워 잠금 안에서 한 번 다시 묻고, 꽂혀 있지 않으면 거기서 재발급한다
+        usage_check.forget_fail(store)
+    return u
 
 
 _NO_REFRESH = threading.local()   # _prefetch 가 도는 동안만 on=True
