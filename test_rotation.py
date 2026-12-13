@@ -5641,10 +5641,67 @@ def case_slot_window_dirs(tmp):
               and not st.is_scoped_blocked(st.load_state(), "D", "Opus"))
         check("한도 분명 + 못 읽음: 예전처럼 막는다",
               sp.mark_ended("D", "Opus") is True and st.is_scoped_blocked(st.load_state(), "D", "Opus"))
+        # 못 읽었으면 어느 한도인지 모른다. 주간 초기화(이틀 뒤)가 아니라 쉬는 시간(5시간)만큼만 막는다
+        until_d = float((st.load_state().get("scoped_blocked") or {}).get("D", {}).get("Opus") or 0)
+        check("못 읽고 막을 때는 주간 초기화까지가 아니라 쉬는 시간만큼만",
+              0 < until_d - time.time() <= sp.limit_detect.DEFAULT_COOLDOWN + 5, until_d - time.time())
         with st.with_lock():
             s4 = st.load_state()
             st.clear_scoped_bucket(s4, "D", "Opus")
             st.save_state(s4)
+        # ── [58-7] 코덱스 검수(2026-12-14)가 짚은 것 ────────────────────────────────────────────────
+        print("  [58-7] 미리 읽기 재발급 금지·설정 못 돌려놓으면 폴더 보존·99% 기준은 미리 넘김에만")
+        # (e) 잠금 밖 미리 읽기 중에는 열쇠를 재발급하지 않는다(그 사이 새 창에 꽂힌 계정의 열쇠가 폐기된다)
+        real_read, real_for = sp._read_usage, uc.get_usage_for
+        seen_flags, seen_allow = [], []
+        sp._read_usage = lambda bucket, label: seen_flags.append(getattr(sp._NO_REFRESH, "on", False)) or dict(free)
+        sp._prefetch("Opus", 97.0, False)
+        check("미리 읽는 동안은 재발급 금지 표시가 켜져 있다", seen_flags and all(seen_flags), seen_flags)
+        check("미리 읽기가 끝나면 표시가 꺼진다", getattr(sp._NO_REFRESH, "on", False) is False)
+        sp._read_usage = real[9]   # 진짜 조회 함수(이 케이스 앞에서 가짜로 바꿔 둔 것을 잠깐 되돌린다)
+        uc.get_usage_for = lambda path, is_current=False, allow_refresh=True: seen_allow.append(allow_refresh) or dict(free)
+        try:
+            not_seated = next(l for l in ("C", "D", "E") if l != sp.slot_current(st.load_state(), "Opus"))
+            sp._read_usage("Opus", not_seated)
+            sp._NO_REFRESH.on = True
+            sp._read_usage("Opus", not_seated)
+        finally:
+            sp._NO_REFRESH.on = False
+            uc.get_usage_for = real_for
+        check("평소엔 안 꽂힌 계정은 재발급을 허용하고, 미리 읽기 중엔 허용하지 않는다", seen_allow == [True, False], seen_allow)
+        sp._read_usage = lambda bucket, label: dict(free)
+        # (f) 설정을 자리 폴더로 못 돌려놓으면 창 폴더를 지우지 않는다
+        alive.add("7215"); starts["7215"] = 100.0
+        sp.prepare_window(7215, "Opus", reclaim=False)
+        d5 = sp.win_dir(7215)
+        cfg5 = sp._load(d5 / ".claude.json")
+        cfg5["projects"]["P9"] = {"allowed": ["z"]}
+        (d5 / ".claude.json").write_text(json.dumps(cfg5), encoding="utf-8")
+        real_wa2 = sp._write_atomic
+
+        def busy(dst, text):
+            if Path(dst).parent == seat and Path(dst).name == ".claude.json":
+                raise PermissionError("다른 프로그램이 쥐고 있음")
+            return real_wa2(dst, text)
+
+        sp._write_atomic = busy
+        try:
+            closed5 = sp.close_window(7215)
+        finally:
+            sp._write_atomic = real_wa2
+        check("설정을 못 돌려놓으면 창 폴더와 바뀐 설정을 그대로 둔다",
+              closed5 is False and "P9" in (sp._load(d5 / ".claude.json") or {}).get("projects", {})
+              and (d5 / ".seed").exists(), closed5)
+        check("다음 정리에서 설정이 자리로 간다",
+              sp.close_window(7215) and not d5.exists()
+              and "P9" in (sp._load(seat / ".claude.json") or {}).get("projects", {}))
+        alive.discard("7215")
+        # (g) 마지막 수단으로 앉힌 계정의 99% 기준은 미리 넘김(97)에만. 켜기 전·끝난 뒤 확인(100)은 100 그대로
+        s6 = {"slots": {"Opus": {"current": "C", "last_resort": "C"}}}
+        check("마지막 수단 계정: 미리 넘김 97 → 99", sp._hold_threshold(s6, "Opus", "C", 97.0) == sp.LAST_RESORT_HOLD)
+        check("마지막 수단 계정: 끝난 뒤 확인 100 → 100(99% 로 닫은 창을 되켜지 않는다)",
+              sp._hold_threshold(s6, "Opus", "C", 100.0) == 100.0)
+        check("보통 계정은 준 기준 그대로", sp._hold_threshold(s6, "Opus", "D", 97.0) == 97.0)
         sp._read_usage = lambda bucket, label: dict(free)
         claude_pool.release_session(7214)
         alive.discard("7214")
