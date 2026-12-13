@@ -1196,10 +1196,25 @@ def _slot_next_for_window(win_pid, bucket: str) -> bool:
     """창이 쥔 계정이 그 모델 한도로 끝났다: 자리 계정을 확인하고 그 창 폴더를 자리 계정으로 옮긴다.
     옮길 계정이 있으면 True. 자리 계정은 밀어내지 않는다(그 계정은 멀쩡하다)."""
     rc, cur = slot_pool.ensure(bucket, threshold=100.0)
-    if not cur:
+    return _move_window_after_ensure(win_pid, bucket, rc, cur)
+
+
+def _move_window_after_ensure(win_pid, bucket: str, rc, cur) -> bool:
+    """자리 확인(ensure) 결과로 창 폴더를 자리 계정으로 옮긴다. 쓸 수 있는 계정으로 실제로 옮겨졌을 때만 True.
+
+    ensure 는 갈아탈 데가 없으면 바닥난 계정을 종료코드 2 와 함께 돌려준다. 그걸 성공으로 보면 바닥 계정으로
+    되켜 8번 돈다. 자격 쓰기가 실패해도 마찬가지라 옮긴 뒤 창 자격이 자리 자격과 같은지 확인한다
+    (코덱스 검수 2026-11-30).
+    """
+    if not cur or rc in (1, 2):
+        log(f"창 {win_pid}: {bucket} 자리에 쓸 수 있는 계정이 없어 옮기지 않는다(종료코드 {rc}, 자리 계정 {cur})")
         return False
+    win = str(slot_pool.win_dir(win_pid))
     with st.with_lock():
-        slot_pool.sync_window(st.load_state(), str(slot_pool.win_dir(win_pid)), bucket, model=bucket, force=True)
+        slot_pool.sync_window(st.load_state(), win, bucket, model=bucket, force=True)
+    if not slot_pool.window_synced(win, bucket):
+        log(f"창 {win_pid}: {bucket} 자리 계정 '{cur}' 자격이 창 폴더에 적용되지 않았다. 되켜지 않는다")
+        return False
     return True
 
 
@@ -2767,6 +2782,10 @@ def main():
             rest = rest[2:]
         else:
             win_pid = None
+        # --unsure: 끝난 까닭이 한도인지 확실하지 않다(확인 요청이 잠깐의 요청 제한·로그인 만료로 실패). cc 가 붙인다
+        unsure = bool(rest) and rest[0] == "--unsure"
+        if unsure:
+            rest = rest[1:]
         bucket = usage_check.bucket_for_model(intended_model(rest)) if usage_check else None
         try:
             own_dir = win_pid is not None and slot_pool.win_dir(win_pid).is_dir()
@@ -2796,20 +2815,21 @@ def main():
             try:
                 ended = held or slot_pool.slot_current(st.load_state(), bucket)
                 if ended:
-                    slot_pool.mark_ended(ended, bucket)
+                    slot_pool.mark_ended(ended, bucket, confirmed=not unsure)
             except Exception as e:
                 log(f"창 {win_pid}: 끝난 계정 확인 중 오류({type(e).__name__})")
             if held:
                 rc, cur = slot_pool.ensure(bucket, threshold=100.0)   # 자리 계정은 그대로 두고 확인만
-                rc = ENSURE_SWITCHED if cur else rc
+                # 자리 계정이 멀쩡하면(0·3) 창을 그리로 옮긴다 = 갈아탐. 갈아탈 데 없음(2)·교체 실패(1)는 그대로 알린다
+                rc = ENSURE_SWITCHED if (cur and rc not in (1, 2)) else rc
             else:
                 rc, cur = slot_pool.ensure(bucket, threshold=100.0, force_next=True)
-            if own_dir and cur:
+            if own_dir:
                 # 한도로 끝난 창은 붙들지 않는다. 기록이 아직 없어(끝난 걸 막 알았다) 붙들기 판단이 "쓸 수 있음" 으로
-                # 나오면 같은 바닥 계정으로 되켜져 8번 돈다
-                with st.with_lock():
-                    slot_pool.sync_window(st.load_state(), str(slot_pool.win_dir(win_pid)), bucket, model=bucket, force=True)
-            if cur:
+                # 나오면 같은 바닥 계정으로 되켜져 8번 돈다. 쓸 계정이 없거나 자격이 창에 안 들어갔으면 실패로 알린다
+                if not _move_window_after_ensure(win_pid, bucket, rc, cur):
+                    return rc if rc in (1, 2) else 1
+            if cur and rc not in (1, 2):
                 print(str(slot_pool.slot_dir(bucket)))
             return rc
         if held and argv[0] == "--slot-check":

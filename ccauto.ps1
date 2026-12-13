@@ -84,6 +84,9 @@ while ($true) {
     # "reached your ..." 는 모델별 한도 문구다(실제: "You've reached your Fable 5 limit").
     # 이게 없어서 2026-08-12 에 Fable 이 막혔는데도 자동 전환이 안 걸렸다.
     $limited = $j -match "weekly limit|usage limit reached|hit your .{0,40}limit|reached your .{0,40}limit|OAuth session expired|5-hour limit|rate.?limit"
+    # 한도 문구가 분명한 경우와, 잠깐의 요청 제한·로그인 만료처럼 까닭이 불분명한 경우를 가른다.
+    # 불분명하면 --slot-next 에 --unsure 를 붙여, 사용량을 못 읽었을 때 그 계정을 주간 초기화까지 막지 않게 한다.
+    $sureLimit = $j -match "weekly limit|usage limit reached|hit your .{0,40}limit|reached your .{0,40}limit|5-hour limit"
     # haiku 로 찔러보면 Fable 칸만 바닥난 경우는 안 잡힌다(그 칸은 haiku 가 안 쓴다).
     # 그래서 사용량 조회(--ensure)를 한 번 더 한다. 종료코드 3 = 그 칸이 바닥나 이미 갈아탔음.
     $switchedAlready = $false
@@ -98,7 +101,15 @@ while ($true) {
         Write-Host ""
         Write-Host "[자동순환] 한도 도달 감지 -> 다음 계정으로 전환합니다..." -ForegroundColor Yellow
         if (-not $switchedAlready) {
-            if ($slotDir) { python $POOL --slot-next --window $PID @runArgs | Out-Null } else { python $POOL --next @runArgs }
+            if ($slotDir) {
+                if ($sureLimit) { python $POOL --slot-next --window $PID @runArgs | Out-Null }
+                else { python $POOL --slot-next --window $PID --unsure @runArgs | Out-Null }
+                if ($LASTEXITCODE -eq 1 -or $LASTEXITCODE -eq 2) {
+                    # 갈아탈 계정이 없거나 자격 옮기기가 실패했다. 같은 계정으로 되켜 봐야 같은 한도 화면만 되풀이한다.
+                    Write-Host "[자동순환] 지금 쓸 수 있는 계정이 없어 다시 켜지 않습니다. 계정 상태를 확인하세요 (cs)." -ForegroundColor Red
+                    break
+                }
+            } else { python $POOL --next @runArgs }
         }
         # 이어받기 인자가 아직 없고, 사용자가 --resume 으로 특정 대화를 고른 게 아니면 붙인다
         $hasResume = ($runArgs -contains "--continue") -or ($runArgs -contains "-c") -or ($runArgs -contains "--resume") -or ($runArgs -contains "-r")

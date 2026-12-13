@@ -4926,6 +4926,17 @@ def case_window_keeps_account(tmp):
         check("창 계정 A 가 멀쩡하면 끝난 창은 정상 종료(0)", rc == 0, rc)
         check("멀쩡한 자리 계정 E 를 안 밀어낸다", sp.slot_current(st.load_state(), "Fable") == "E")
         usage["A"] = u(40, 100, now + 6 * 86400)   # A 의 Fable 이 바닥
+        # 자리 계정 E 도 주간 100% 라 갈아탈 데가 없다. 예전엔 이때도 3 을 내고 바닥난 E 로 옮겨 되켰다(코덱스 검수 2026-11-30)
+        rc = cli("--slot-check", "--window", 8101, "--model", "fable")
+        check("창 계정도 자리 계정도 바닥이면 되켜지 않는다(2)", rc == 2, rc)
+        check("바닥난 자리 계정으로 창을 옮기지 않는다", holds(8101) == "A", holds(8101))
+        usage["E"] = u(30, 84, now + 2 * 86400)    # 자리 계정 E 가 다시 멀쩡
+        with st.with_lock():
+            s7 = st.load_state()
+            st.clear_account_block(s7, "E")
+            st.clear_scoped_bucket(s7, "E", "Fable")
+            (s7.get("usage_seen") or {}).pop("E", None)
+            st.save_state(s7)
         rc = cli("--slot-check", "--window", 8101, "--model", "fable")
         check("창 계정 A 의 Fable 이 바닥이면 한도로 끝난 것(3) → cc 가 되켠다", rc == claude_pool.ENSURE_SWITCHED, rc)
         check("그 창은 자리 계정 E 로 옮겨져 되켜진다", holds(8101) == "E", holds(8101))
@@ -5492,6 +5503,152 @@ def case_slot_window_dirs(tmp):
         sp.tend(claude_pool.PREEMPT_PCT)
         check("띄우다 만 폴더(주인 없이 10분)는 치운다", not Path(apath2).exists())
         claude_pool.release_session(7301)
+        # ── [58-6] 코덱스 검수(2026-11-30)가 재현한 네 가지. 전부 고치기 전 코드에서 실패한다 ──────────────
+        # style-guard:off (자리=slot, 칸=bucket 은 이 저장소 코드 용어)
+        print("  [58-6] 닫을 때 설정 합치기·기록 보존·옮기기 실패·불분명한 끝남")
+        seat = sp.slot_dir("Opus")
+        # (a) 두 창이 서로 다른 프로젝트 항목을 고치고 차례로 닫아도 둘 다 남는다
+        (seat / ".claude.json").write_text(json.dumps(
+            {"oauthAccount": {"emailAddress": "seat"}, "tipsHistory": {"x": 1}, "gone": 1,
+             "projects": {"P0": {"allowed": ["a"]}}}), encoding="utf-8")
+        for w in (7211, 7212):
+            alive.add(str(w)); starts[str(w)] = 100.0
+            sp.prepare_window(w, "Opus", reclaim=False)
+        for w, proj in ((7211, "P1"), (7212, "P2")):
+            cfgp = sp.win_dir(w) / ".claude.json"
+            cfg = sp._load(cfgp)
+            cfg["projects"][proj] = {"allowed": [proj]}
+            cfg["oauthAccount"] = {"emailAddress": f"win-{w}"}
+            if w == 7212:
+                cfg.pop("gone")                      # 이 창이 지운 키
+                cfg["projects"]["P0"]["extra"] = 2   # 같은 항목 안쪽만 고침
+            cfgp.write_text(json.dumps(cfg), encoding="utf-8")
+            os.utime(cfgp, (now + 20 + w, now + 20 + w))
+        check("첫 창을 닫는다", sp.close_window(7211) and not sp.win_dir(7211).exists())
+        merged = sp._load(seat / ".claude.json")
+        merged["tipsHistory"]["y"] = 2               # 그사이 자리 설정이 따로 바뀜(다른 창 몫)
+        (seat / ".claude.json").write_text(json.dumps(merged), encoding="utf-8")
+        check("둘째 창을 닫는다", sp.close_window(7212) and not sp.win_dir(7212).exists())
+        got = sp._load(seat / ".claude.json") or {}
+        check("먼저 닫힌 창이 고친 프로젝트 항목이 안 사라진다",
+              set(got.get("projects") or {}) == {"P0", "P1", "P2"}, got.get("projects"))
+        check("같은 항목 안쪽만 고친 것도 합쳐진다", got["projects"]["P0"] == {"allowed": ["a"], "extra": 2}, got["projects"]["P0"])
+        check("창이 안 건드린 키는 자리 것 그대로", got.get("tipsHistory") == {"x": 1, "y": 2}, got.get("tipsHistory"))
+        check("창이 지운 키는 지워진다", "gone" not in got, list(got))
+        check("계정 표시는 자리 것 그대로", got.get("oauthAccount") == {"emailAddress": "seat"}, got.get("oauthAccount"))
+        check("합치기 잠금 파일이 안 남는다", not (seat / ".claude.json.merge-lock").exists())
+        # (b) 자리에 입력 기록이 아직 없을 때 켠 창의 기록도 남는다
+        seat_s = sp.slot_dir("Sonnet")
+        try:
+            (seat_s / "history.jsonl").unlink()
+        except OSError:
+            pass
+        alive.add("7213"); starts["7213"] = 100.0
+        sp.prepare_window(7213, "Sonnet", reclaim=False)
+        d3 = sp.win_dir(7213)
+        check("자리에 기록 파일이 없으면 켤 때 만든다", (seat_s / "history.jsonl").exists() and (d3 / "history.jsonl").exists())
+        (d3 / "history.jsonl").unlink()              # claude 가 새 파일로 바꿔 쓴 꼴 + 자리 파일도 없던 옛 창
+        (seat_s / "history.jsonl").unlink()
+        (d3 / "history.jsonl").write_text("첫 창 입력\n", encoding="utf-8")
+        real_copy2 = sp.shutil.copy2
+
+        def bad_copy2(src, dst, *a, **k):
+            if Path(src).name == "history.jsonl":
+                raise OSError("디스크 꽉 참")
+            return real_copy2(src, dst, *a, **k)
+
+        sp.shutil.copy2 = bad_copy2
+        try:
+            closed = sp.close_window(7213)
+        finally:
+            sp.shutil.copy2 = real_copy2
+        check("기록을 못 옮기면 창의 기록 사본을 지우지 않는다",
+              closed is False and (d3 / "history.jsonl").read_text(encoding="utf-8") == "첫 창 입력\n", closed)
+        check("다음 정리에서 기록이 자리로 간다",
+              sp.close_window(7213) and not d3.exists()
+              and "첫 창 입력" in (seat_s / "history.jsonl").read_text(encoding="utf-8"))
+        # (c) 갈아탈 계정이 없거나 자격이 창에 안 들어가면 옮겼다고 하지 않는다
+        alive.add("7214"); starts["7214"] = 100.0
+        sp.prepare_window(7214, "Opus", reclaim=False)
+        d4 = sp.win_dir(7214)
+        seat_cur = sp.slot_current(st.load_state(), "Opus")
+        check("자리 계정이 바닥이고 갈아탈 데가 없으면(2) 옮기지 않는다",
+              claude_pool._move_window_after_ensure(7214, "Opus", 2, seat_cur) is False)
+        check("교체 실패(1)도 옮기지 않는다", claude_pool._move_window_after_ensure(7214, "Opus", 1, seat_cur) is False)
+        other = next(l for l in ("C", "D", "E") if l != seat_cur)
+        with st.with_lock():
+            s4 = st.load_state()
+            sp.switch(s4, "Opus", other, "시험")   # 자리 계정만 바뀌고 창은 아직 옛 계정을 쥠
+            st.save_state(s4)
+        sa._write_owner_only(d4 / ".credentials.json", cred(seat_cur))
+        real_wa = sp._write_atomic
+
+        def bad_wa(dst, text):
+            if Path(dst).name == ".credentials.json":
+                raise OSError("다른 프로그램이 쥐고 있음")
+            return real_wa(dst, text)
+
+        sp._write_atomic = bad_wa
+        try:
+            moved = claude_pool._move_window_after_ensure(7214, "Opus", 0, other)
+        finally:
+            sp._write_atomic = real_wa
+        check("자격 쓰기가 실패하면 옮겼다고 하지 않는다",
+              moved is False and fp(d4 / ".credentials.json") == fp(sp.store_path("Opus", seat_cur)), moved)
+        check("쓸 수 있는 계정으로 실제로 옮겨지면 True",
+              claude_pool._move_window_after_ensure(7214, "Opus", 0, other) is True
+              and fp(d4 / ".credentials.json") == fp(sp.store_path("Opus", other)))
+
+        def cli6(*args):
+            old_argv = sys.argv
+            sys.argv = ["claude_pool.py", *map(str, args)]
+            try:
+                import io, contextlib
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    return claude_pool.main(), buf.getvalue()
+            finally:
+                sys.argv = old_argv
+
+        with st.with_lock():
+            s4 = st.load_state()
+            st.note_session_claim(s4, 7214, "Opus", other, model="claude-opus-5-5", slot="Opus")
+            st.save_state(s4)
+        real_ensure, real_ended = sp.ensure, sp.mark_ended
+        ended_calls = []
+        sp.mark_ended = lambda label, bucket, confirmed=True: ended_calls.append((label, bucket, confirmed)) or False
+        try:
+            sp.ensure = lambda bucket, **k: (2, other)
+            rc6, out6 = cli6("--slot-next", "--window", 7214, "--unsure", "--model", "opus")
+            check("--slot-next: 갈아탈 데가 없으면 2 를 내고 폴더를 안 찍는다(되켜지 않게)", rc6 == 2 and not out6.strip(), (rc6, out6))
+            check("--unsure 면 끝난 계정을 확인된 한도로 넘기지 않는다", ended_calls[-1:] == [(other, "Opus", False)], ended_calls)
+            sp.ensure = lambda bucket, **k: (0, other)
+            rc6, out6 = cli6("--slot-next", "--window", 7214, "--model", "opus")
+            check("--slot-next: 정상이면 폴더를 찍는다", rc6 == 0 and str(sp.slot_dir("Opus")) in out6, (rc6, out6))
+            check("--unsure 가 없으면 확인된 한도로 넘긴다", ended_calls[-1:] == [(other, "Opus", True)], ended_calls)
+        finally:
+            sp.ensure, sp.mark_ended = real_ensure, real_ended
+        # (d) 끝난 까닭이 불분명하고 사용량도 못 읽으면 막지 않는다. 한도가 분명하면 예전처럼 막는다
+        sp._read_usage = lambda bucket, label: None
+        with st.with_lock():
+            s4 = st.load_state()
+            st.clear_scoped_bucket(s4, "D", "Opus")
+            (s4.get("blocked") or {}).pop("D", None)
+            (s4.get("usage_seen") or {}).pop("D", None)
+            st.save_state(s4)
+        check("불분명 + 못 읽음: 막지 않는다",
+              sp.mark_ended("D", "Opus", confirmed=False) is False
+              and not st.is_scoped_blocked(st.load_state(), "D", "Opus"))
+        check("한도 분명 + 못 읽음: 예전처럼 막는다",
+              sp.mark_ended("D", "Opus") is True and st.is_scoped_blocked(st.load_state(), "D", "Opus"))
+        with st.with_lock():
+            s4 = st.load_state()
+            st.clear_scoped_bucket(s4, "D", "Opus")
+            st.save_state(s4)
+        sp._read_usage = lambda bucket, label: dict(free)
+        claude_pool.release_session(7214)
+        alive.discard("7214")
+        sp.close_window(7214)
         # (6) 꺼 두면 예전처럼 자리 폴더
         (tmp / "creds").mkdir(exist_ok=True)
         (tmp / "creds" / ".no-window-dirs").write_text("", encoding="utf-8")

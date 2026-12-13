@@ -215,6 +215,7 @@ def ensure_dir(bucket: str) -> Path:
 WIN_SUB = "w"
 WIN_SLOT_FILE = ".slot"
 WIN_SEED_FILE = ".seed"
+WIN_CFG_BASE = ".claude.json.base"   # 창을 켤 때의 .claude.json 사본(닫을 때 바뀐 것만 합치는 기준)
 WIN_COPY = COPY_FILES + ("mcp-needs-auth-cache.json", ".claude.json")
 WIN_STALE = 3600   # 표시도 없고 이만큼 안 건드린 창 폴더는 치운다
 
@@ -490,7 +491,21 @@ def _fill_win_dir(d: Path, seed: Path) -> None:
                 shutil.copy2(src, dst)
         except OSError:
             pass
+    try:
+        if (d / ".claude.json").exists() and not (d / WIN_CFG_BASE).exists():
+            # 닫을 때 "이 창이 바꾼 것"만 골라 자리 설정에 합치려고 켤 때의 사본을 남긴다(close_window)
+            shutil.copy2(d / ".claude.json", d / WIN_CFG_BASE)
+    except OSError:
+        pass
     src, dst = seed / "history.jsonl", d / "history.jsonl"
+    if not src.exists() and not dst.exists():
+        try:
+            # 자리에 입력 기록이 아직 없으면 빈 파일부터 만든다. 없으면 창이 제 파일을 따로 만들고
+            # 닫을 때 그 기록이 통째로 사라졌다(코덱스 검수 2026-11-30)
+            with open(src, "ab"):
+                pass
+        except OSError:
+            pass
     if src.exists() and not dst.exists():
         try:
             os.link(src, dst)
@@ -671,7 +686,7 @@ def window_exhausted(label: str, bucket: str, threshold: float = 100.0, on_unrea
     return bool(kind)
 
 
-def mark_ended(label: str, bucket: str) -> bool:
+def mark_ended(label: str, bucket: str, confirmed: bool = True) -> bool:
     """창이 `label` 계정으로 `bucket` 한도에 끝났다(cc 의 --slot-next). 같은 계정을 쥔 다른 창도 옮겨지게 기록한다.
 
     실제로 읽어 멀쩡하면 적지 않는다(끝났다는 판단이 틀릴 때가 있다: 2026-11-30 02:49 B 는 실제로 멀쩡했다).
@@ -680,7 +695,10 @@ def mark_ended(label: str, bucket: str) -> bool:
     """
     if not label or not bucket:
         return False
-    if not window_exhausted(label, bucket, on_unread=True):
+    # confirmed=False: 끝난 까닭이 그 계정·모델의 한도인지 모른다(확인 요청이 잠깐의 요청 제한이나 로그인 만료로
+    # 실패한 경우). 그때는 실제로 읽어 바닥일 때만 적는다. 못 읽었다고 주간 초기화까지 막으면 멀쩡한 계정이 논다
+    # (코덱스 검수 2026-11-30)
+    if not window_exhausted(label, bucket, on_unread=bool(confirmed)):
         return False
     with st.with_lock():
         state = st.load_state()
@@ -846,6 +864,79 @@ def prepare_window(pid, bucket: str | None, reclaim: bool = True) -> tuple:
         return rc, path
 
 
+def _merge3(base, mine, latest):
+    """`base`→`mine` 으로 바뀐 것만 `latest` 에 얹은 새 dict. 사전 값은 안쪽까지 같은 규칙으로 합친다.
+    mine 이 안 건드린 키는 latest 것 그대로(다른 창이 그사이 바꾼 것을 지킨다)."""
+    out = dict(latest)
+    for k in set(base) | set(mine):
+        if k in mine and k in base and mine[k] == base[k]:
+            continue
+        if k not in mine:
+            out.pop(k, None)   # 이 창이 지웠다
+        elif isinstance(mine[k], dict) and isinstance(out.get(k), dict):
+            out[k] = _merge3(base[k] if isinstance(base.get(k), dict) else {}, mine[k], out[k])
+        else:
+            out[k] = mine[k]
+    return out
+
+
+def _merge_cfg_back(src: Path, base_path: Path, dst: Path) -> bool:
+    """창의 .claude.json 에서 켠 뒤 바뀐 것만 자리 폴더 설정에 합친다. 썼으면 True.
+
+    여러 창이 거의 동시에 닫혀도 서로 덮지 않게 자리 폴더에 잠금 파일을 두고 그 안에서 읽고 쓴다
+    (계정 교체 잠금은 다시 못 잡는다: 창 치우기가 그 잠금 안에서도 불린다). 켤 때 사본이 없는 옛 창은
+    창에 있는 값을 전부 바뀐 것으로 본다(그래도 자리에만 있는 키는 남는다). 계정 표시는 자리 것 그대로.
+    """
+    mine = _load(src)
+    if not isinstance(mine, dict):
+        return False
+    base = _load(base_path)
+    base = base if isinstance(base, dict) else {}
+    mine, base = dict(mine), dict(base)
+    mine.pop("oauthAccount", None)
+    base.pop("oauthAccount", None)
+    if mine == base:
+        return False
+    lock, fd = dst.with_name(dst.name + ".merge-lock"), None
+    deadline = time.time() + 5
+    while fd is None:
+        try:
+            fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except OSError:
+            try:
+                if time.time() - lock.stat().st_mtime > 30:
+                    lock.unlink()   # 죽은 프로세스가 남긴 잠금
+                    continue
+            except OSError:
+                pass
+            if time.time() > deadline:
+                break   # 못 잡아도 합치기는 한다(통째 덮기보다 낫다)
+            time.sleep(0.05)
+    try:
+        latest = _load(dst)
+        out = _merge3(base, mine, latest if isinstance(latest, dict) else {})
+        _write_atomic(dst, json.dumps(out))
+        return True
+    finally:
+        if fd is not None:
+            os.close(fd)
+            try:
+                lock.unlink()
+            except OSError:
+                pass
+
+
+def window_synced(pid, slot: str) -> bool:
+    """창 폴더의 자격이 지금 `slot` 자리 계정의 자격과 같은가(옮기기가 실제로 적용됐는지 확인용)."""
+    try:
+        d = _win_path(pid)
+        mine, live = _load(d / CRED_NAME), _load(live_path(slot))
+        return bool(isinstance(mine, dict) and isinstance(live, dict)
+                    and sa._obj_fingerprint(mine) == sa._obj_fingerprint(live))
+    except Exception:
+        return False
+
+
 def close_window(pid) -> bool:
     """창이 끝났다: 바뀐 설정과 기록을 자리 폴더로 돌려놓고 창 폴더를 치운다. 치웠으면 True.
 
@@ -859,6 +950,7 @@ def close_window(pid) -> bool:
     if not d.is_dir() or win_of_dir(d) is None:
         return False
     meta = _load(d / WIN_SEED_FILE) or {}
+    keep_history = False
     seed = Path(meta["seed"]) if meta.get("seed") else None
     if seed is None or not seed.is_dir():
         b = win_slot(d)
@@ -867,21 +959,21 @@ def close_window(pid) -> bool:
         for name in WIN_COPY:
             src, dst = d / name, seed / name
             try:
+                if name == ".claude.json":
+                    # 통째로 덮으면 먼저 닫힌 다른 창이 남긴 변경이 사라진다(두 창이 다른 프로젝트 항목을 고친 뒤
+                    # 차례로 닫으면 뒤 창 것만 남았다. 코덱스 검수 2026-11-30). 켤 때 사본과 달라진 것만 합친다
+                    if src.exists():
+                        _merge_cfg_back(src, d / WIN_CFG_BASE, dst)
+                    continue
                 if src.exists() and (not dst.exists() or src.stat().st_mtime > dst.stat().st_mtime + 1):
-                    if name == ".claude.json":
-                        cfg, old = _load(src), _load(dst)
-                        if not isinstance(cfg, dict):
-                            continue
-                        if isinstance(old, dict) and "oauthAccount" in old:
-                            cfg["oauthAccount"] = old["oauthAccount"]   # 계정 표시는 자리 것 그대로
-                        _write_atomic(dst, json.dumps(cfg))
-                    else:
-                        shutil.copy2(src, dst)
+                    shutil.copy2(src, dst)
             except OSError:
                 pass
         src, dst = d / "history.jsonl", seed / "history.jsonl"
         try:
-            if src.exists() and dst.exists() and not os.path.samefile(src, dst):
+            if src.exists() and not dst.exists():
+                shutil.copy2(src, dst)   # 자리에 기록 파일이 없던 때 켠 창: 창의 기록이 곧 전부다
+            elif src.exists() and not os.path.samefile(src, dst):
                 with open(src, "rb") as f:   # 묶음이 끊겼다(claude 가 새 파일로 바꿔 씀). 덧붙은 만큼만 옮긴다
                     f.seek(int(meta.get("history") or 0))
                     tail = f.read()
@@ -889,7 +981,13 @@ def close_window(pid) -> bool:
                     with open(dst, "ab") as f:
                         f.write(tail)
         except OSError:
-            pass
+            keep_history = True   # 못 옮겼다. 창의 기록 사본을 지우지 않는다
+    elif (d / "history.jsonl").exists():
+        keep_history = True       # 돌려놓을 자리 폴더를 못 찾았다
+    if keep_history:
+        # 아무것도 지우지 않고 둔다(.seed 를 지우면 다음 정리가 돌려놓을 곳을 못 찾는다). 다음 정리 때 다시 해 본다
+        log(f"창 {pid}: 입력 기록을 자리 폴더로 못 옮겨 창 폴더를 그대로 둔다({d})")
+        return False
     left = False
     for p in list(d.iterdir()):
         try:
