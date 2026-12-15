@@ -5545,6 +5545,26 @@ def case_slot_window_dirs(tmp):
         check("창이 지운 키는 지워진다", "gone" not in got, list(got))
         check("계정 표시는 자리 것 그대로", got.get("oauthAccount") == {"emailAddress": "seat"}, got.get("oauthAccount"))
         check("합치기 잠금 파일이 안 남는다", not (seat / ".claude.json.merge-lock").exists())
+        # (a-2) 2026-12-15 사고: 홈 폴더 창이 폴더 신뢰를 False 로 남기고 닫혀, 자리 설정의 True 를 덮었다.
+        # 그 뒤 Opus 창마다 신뢰 물음이 떴다(홈 폴더 신뢰는 claude 가 파일에 안 남겨 저절로 안 풀림).
+        (seat / ".claude.json").write_text(json.dumps(
+            {"projects": {"H": {"hasTrustDialogAccepted": True, "n": 1},
+                          "N": {"hasTrustDialogAccepted": False}}}), encoding="utf-8")
+        alive.add("7214"); starts["7214"] = 100.0
+        sp.prepare_window(7214, "Opus", reclaim=False)
+        cfgp = sp.win_dir(7214) / ".claude.json"
+        cfg = sp._load(cfgp)
+        cfg["projects"]["H"]["hasTrustDialogAccepted"] = False
+        cfg["projects"]["H"]["n"] = 2
+        cfg["projects"]["N"]["hasTrustDialogAccepted"] = True   # 새로 신뢰한 폴더
+        cfgp.write_text(json.dumps(cfg), encoding="utf-8")
+        os.utime(cfgp, (now + 9000, now + 9000))
+        check("신뢰를 내린 창을 닫는다", sp.close_window(7214) and not sp.win_dir(7214).exists())
+        got = (sp._load(seat / ".claude.json") or {}).get("projects") or {}
+        check("창이 신뢰 표시를 내려도 자리 설정의 신뢰는 그대로",
+              got.get("H") == {"hasTrustDialogAccepted": True, "n": 2}, got.get("H"))
+        check("창이 새로 신뢰한 폴더는 자리에 합쳐진다",
+              got.get("N") == {"hasTrustDialogAccepted": True}, got.get("N"))
         # (b) 자리에 입력 기록이 아직 없을 때 켠 창의 기록도 남는다
         seat_s = sp.slot_dir("Sonnet")
         try:

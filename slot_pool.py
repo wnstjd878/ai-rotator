@@ -890,6 +890,21 @@ def _merge3(base, mine, latest):
     return out
 
 
+def _keep_trust(latest: dict, out: dict) -> None:
+    """자리 설정에서 신뢰한 폴더는 창이 신뢰를 내려도 그대로 둔다(새로 신뢰한 것은 _merge3 가 합친다).
+
+    claude 는 홈 폴더 신뢰를 그 창 안에서만 쓰고 파일에는 False 로 남긴다. 그 값을 합치면 그 뒤 켜는 창마다
+    신뢰 물음이 뜨고 눌러도 안 풀린다(2026-12-15 Opus 자리에서 실제로 일어남).
+    """
+    lp, op = latest.get("projects"), out.get("projects")
+    if not isinstance(lp, dict) or not isinstance(op, dict):
+        return
+    for k, v in lp.items():
+        o = op.get(k)
+        if isinstance(v, dict) and v.get("hasTrustDialogAccepted") is True and isinstance(o, dict):
+            op[k] = {**o, "hasTrustDialogAccepted": True}
+
+
 def _load_strict(path: Path) -> dict:
     """설정 파일을 사전으로 읽는다. 못 읽거나(다른 프로그램이 쥠) 깨졌거나 사전이 아니면 OSError."""
     try:
@@ -942,6 +957,7 @@ def _merge_cfg_back(src: Path, base_path: Path, dst: Path) -> bool:
         # 남고 나머지 설정이 전부 사라진다(코덱스 검수 2026-12-14: PermissionError 로 재현)
         latest = _load_strict(dst) if dst.exists() else {}
         out = _merge3(base, mine, latest)
+        _keep_trust(latest, out)
         _write_atomic(dst, json.dumps(out))
         return True
     finally:
