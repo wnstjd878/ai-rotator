@@ -423,11 +423,35 @@ def read_label(label: str) -> dict:
     return with_page(label, lambda pg: _read_one(pg, label))
 
 
+def unblock_after_claim(label: str) -> bool:
+    """초기화권을 쓴 계정의 순환기 막힘 기록(계정 전체 + 모델 칸)을 지운다. 지웠으면 True.
+
+    2026-12-17 실사고: C 에 초기화권을 써서 주간 48%·Fable 0% 가 됐는데 순환기에는 '12/18 08:00 까지 막힘' 이
+    남아, 초기화가 가장 이른 계정인데도 하루 반 동안 안 쓰였다. 막힘 해제 시각은 막던 순간의 초기화 시각이라
+    초기화권으로 한도가 돌아와도 저절로 안 바뀐다.
+    푸는 쪽이라 틀려도 손해가 작다. 아직 찬 칸이 있으면 다음 사용량 확인이 다시 막는다.
+    실패해도 초기화권 쓰기 결과를 바꾸지 않는다(주기 작업 sweep_stale_blocks 가 30분 안에 다시 본다).
+    """
+    try:
+        import pool_state as st
+        with st.with_lock():
+            s = st.prune_blocked(st.load_state())
+            st.clear_blocked_label(s, label)
+            st._push_history(s, label, "unblocked", "초기화권 사용, 막힘 기록 지움")
+            st.save_state(s)
+        return True
+    except Exception as e:
+        print(f"[reset_credits] {label}: 순환기 막힘 기록을 못 지웠습니다({type(e).__name__})")
+        return False
+
+
 def main(argv: list[str]) -> int:
     if argv[:1] == ["--claim"]:
         if len(argv) != 3 or argv[1] not in labels():
             print(json.dumps({"ok": False, "why": "사용: --claim <라벨> <초기화권 번호>"}, ensure_ascii=False)); return 2
         r = with_page(argv[1], lambda pg: _claim_one(pg, argv[1], argv[2]))
+        if isinstance(r, dict) and r.get("ok"):
+            r["unblocked"] = unblock_after_claim(argv[1])
         print("CLAIM " + json.dumps(r, ensure_ascii=False), flush=True)
         argv = [argv[1]]   # 그 계정만 다시 읽어 파일에 반영
     try:

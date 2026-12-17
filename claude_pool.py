@@ -1404,15 +1404,65 @@ def _revive_account_blocks(state: dict, usages: dict | None = None,
         if not u:
             continue
         wk, se = u.get("weekly_pct"), u.get("session_pct")
-        if wk is None or se is None:
+        if wk is None:
             continue
-        if float(wk) >= below or float(se) >= below:
+        if se is None and not _weekly_block(until, u, now):
+            continue    # 5시간 값을 못 읽었고 5시간 한도로 막았을 수 있다. 모르는 것은 열린 것으로 보지 않는다
+        if float(wk) >= below or (se is not None and float(se) >= below):
             continue    # 찼거나, 창 지키기가 미리 넘긴 문턱 위다(풀면 되돌림이 도로 끌고 온다)
         if st.clear_account_block(state, label, now):
             freed.append(label)
+            se_txt = "모름" if se is None else f"{max(0.0, 100 - float(se)):.0f}%"
             log(f"'{label}' 계정이 실제로는 열려 있어 막힘을 풉니다"
-                f" (세션 남은 {max(0.0, 100 - float(se)):.0f}%,"
+                f" (세션 남은 {se_txt},"
                 f" 주간 남은 {max(0.0, 100 - float(wk)):.0f}%).")
+            # 같은 조회에 칸 값도 들어 있다. 계정만 풀고 칸 막힘을 두면 그 칸 자리는 이 계정을 계속 못 고른다
+            _open_scoped_seen(state, label, u, below)
+    return freed
+
+
+SESSION_WINDOW = 5 * 3600   # 5시간 한도 창. 이보다 길게 남은 막힘은 5시간 한도로 건 것일 수 없다
+
+
+def _weekly_block(until, usage: dict, now: float) -> bool:
+    """5시간 값이 안 읽힐 때, 이 막힘이 주간 한도로 건 것인지(그러면 주간 값만으로 풀어도 된다).
+
+    2026-12-17 실사고: 다섯 계정 모두 5시간 값이 비어 와서(1년 토큰) 위 조건이 매번 건너뛰었고,
+    초기화권으로 주간 48% 가 된 C 가 '12/18 08:00 까지 막힘' 으로 하루 반을 놀았다.
+    막힘 해제 시각이 주간 초기화 시각과 같거나, 5시간 창보다 길게 남았으면 주간 막힘이다.
+    짧은 막힘(5시간 한도·로그인 거절 15분·이 기계만 막힘)은 여기서 풀지 않는다.
+    """
+    try:
+        until = float(until)
+    except (TypeError, ValueError):
+        return False
+    try:
+        wr = float(usage.get("weekly_reset") or 0)
+    except (TypeError, ValueError):
+        wr = 0.0
+    if wr and abs(until - wr) <= 600:
+        return True
+    return until - now > SESSION_WINDOW + 600
+
+
+def _open_scoped_seen(state: dict, label: str, usage: dict, below: float = PREEMPT_PCT) -> list:
+    """이미 읽어 둔 사용량으로 그 계정의 칸 막힘 중 실제로 열린 칸을 푼다. 푼 칸 이름들. 조회는 안 한다.
+
+    _revive_scoped 는 갈아탈 계정이 하나도 없을 때만 돈다. 다른 계정이 후보로 남아 있으면
+    초기화권으로 살아난 칸이 기록상 막힌 채 초기화 시각까지 안 쓰인다(2026-12-17 C 의 Fable 0%).
+    못 읽은 칸과 문턱 위 칸은 손대지 않는다(_revive_scoped 와 같은 기준).
+    """
+    if usage_check is None or not usage:
+        return []
+    freed = []
+    for name in sorted(st.scoped_blocked_buckets(state, label, time.time())):
+        pct = usage_check.scoped_pct(usage, name)
+        if pct is None or pct >= below:
+            continue
+        if st.clear_scoped_bucket(state, label, name):
+            freed.append(name)
+            log(f"'{label}' 의 {name} 칸이 실제로는 열려 있어 막힘을 풉니다 "
+                f"(남은 {max(0, 100 - pct):.0f}%).")
     return freed
 
 
@@ -1442,6 +1492,8 @@ def _remember_and_revive(seen) -> set:
             st.note_usage(s, l, u)
             st.note_weekly_reset(s, l, u.get("weekly_reset"))
         freed = _revive_account_blocks(s, dict(pairs), probe=False)
+        for l, u in pairs:   # 계정은 안 막혔고 칸만 막힌 계정도 읽은 값으로 푼다(조회 추가 없음)
+            _open_scoped_seen(s, l, u)
         st.save_state(s)
     finally:
         lock.__exit__(None, None, None)
