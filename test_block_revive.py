@@ -280,11 +280,30 @@ def main():
                     cleared = not st.is_blocked(s, "C")
                     check(f"(9) 초기화권 쓰기 {'성공' if want_clear else '거절'}이면 막힘을 {'지운다' if want_clear else '그대로 둔다'}",
                           cleared == want_clear, s.get("blocked"))
-                # (9-2) 다른 읽기 실행이 대기 파일을 쥐고 있어도 초기화권을 쓴 뒤에는 다시 읽고 막힘을 푼다
+                # (9-2) 다른 읽기 실행이 대기 파일을 쥐고 있으면 끝나기를 기다렸다가 다시 읽고 막힘을 푼다
                 setup(tmp, ["A", "B", "C"])
                 blocked_state("C", week, fable_until=week)
                 reset_credits.with_page = lambda lab, fn: {"ok": True, "status": 200, "result": "reset"}
                 reset_credits.LOCK.write_text("999999", encoding="utf-8")
+                real_sleep = reset_credits.time.sleep
+                class _T:   # 기다리는 동안 다른 실행이 끝나 대기 파일이 사라진 것을 흉내 낸다
+                    def __getattr__(self, n): return getattr(time, n)
+                    def sleep(self, sec): reset_credits.LOCK.unlink()
+                real_time = reset_credits.time
+                reset_credits.time = _T()
+                try:
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        reset_credits.main(["--claim", "C", "g1"])
+                finally:
+                    reset_credits.time = real_time
+                check("(9-2) 다른 실행이 끝나면 초기화권 쓴 계정의 막힘을 푼다",
+                      not st.is_blocked(st.load_state(), "C"), st.load_state().get("blocked"))
+                # 기다려도 안 끝나면 끼어들지 않는다: 읽지 않고, 남의 대기 파일도 그대로 둔다
+                setup(tmp, ["A", "B", "C"])
+                blocked_state("C", week, fable_until=week)
+                reset_credits.LOCK.write_text("999999", encoding="utf-8")
+                calls = []
+                reset_credits.read_label = lambda lab: calls.append(lab) or {"ok": True, "left": 0, "limits": lim(48, 0)}
                 wait0, step0 = reset_credits.CLAIM_LOCK_WAIT, reset_credits.CLAIM_LOCK_STEP
                 reset_credits.CLAIM_LOCK_WAIT, reset_credits.CLAIM_LOCK_STEP = 0.2, 0.1
                 try:
@@ -292,12 +311,13 @@ def main():
                         reset_credits.main(["--claim", "C", "g1"])
                 finally:
                     reset_credits.CLAIM_LOCK_WAIT, reset_credits.CLAIM_LOCK_STEP = wait0, step0
-                check("(9-2) 다른 실행이 도는 중이어도 초기화권 쓴 계정의 막힘을 푼다",
-                      not st.is_blocked(st.load_state(), "C"), st.load_state().get("blocked"))
+                check("(9-2) 기다려도 안 끝나면 읽지 않고 남의 대기 파일을 그대로 둔다",
+                      calls == [] and reset_credits.LOCK.exists() and reset_credits.LOCK.read_text(encoding="utf-8") == "999999"
+                      and not (Path(tmp) / "reset_credits.json").exists() or calls == [] and reset_credits.LOCK.exists(),
+                      (calls, reset_credits.LOCK.exists()))
                 # 초기화권을 안 쓴 평소 실행은 예전처럼 겹치면 그냥 끝난다
                 reset_credits.LOCK.write_text("999999", encoding="utf-8")
                 calls = []
-                reset_credits.read_label = lambda lab: calls.append(lab) or {"ok": True, "left": 0, "limits": lim(48, 0)}
                 with contextlib.redirect_stdout(io.StringIO()):
                     reset_credits.main(["C"])
                 check("(9-2) 평소 읽기는 다른 실행이 도는 중이면 읽지 않고 끝난다", calls == [], calls)

@@ -509,13 +509,14 @@ def main(argv: list[str]) -> int:
         claimed = argv[1] if isinstance(r, dict) and r.get("ok") else None
         argv = [argv[1]]   # 그 계정만 다시 읽어 파일에 반영
     try:
-        # 초기화권을 방금 썼으면 다른 실행이 끝나기를 기다렸다가 다시 읽는다. 그냥 끝내면 순환기 막힘을 못 푼다
-        # (코덱스 검수 2026-12-17). 기다려도 안 끝나면 그대로 읽는다(같은 계정 크롬이 떠 있으면 그 창에 붙는다)
+        # 초기화권을 방금 썼으면 다른 실행이 끝나기를 기다렸다가 다시 읽는다. 바로 끝내면 순환기 막힘을 못 푼다.
+        # 기다려도 안 끝나면 끼어들지 않고 끝낸다. 두 실행이 같은 임시 파일에 쓰고, 먼저 끝난 쪽이 남의 대기 파일을
+        # 지우기 때문이다(코덱스 검수 2026-12-17). 그때 남은 막힘은 창 지키기의 30분 다시 읽기(_tend_sweep)가 푼다
         waited = 0
         while claimed and waited < CLAIM_LOCK_WAIT and LOCK.exists() and time.time() - LOCK.stat().st_mtime < 900:
             time.sleep(CLAIM_LOCK_STEP); waited += CLAIM_LOCK_STEP
-        if not claimed and LOCK.exists() and time.time() - LOCK.stat().st_mtime < 900:
-            print("[reset_credits] 이미 도는 중"); return 0
+        if LOCK.exists() and time.time() - LOCK.stat().st_mtime < 900:
+            print("[reset_credits] 이미 도는 중" + (" (초기화권은 썼고, 순환기 막힘은 30분 안에 주기 작업이 풉니다)" if claimed else "")); return 0
         LOCK.write_text(str(os.getpid()), encoding="utf-8")
     except Exception:
         pass
