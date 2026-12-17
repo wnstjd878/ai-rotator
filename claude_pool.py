@@ -1528,6 +1528,24 @@ def sweep_stale_blocks(min_interval: float = 1800) -> list:
     return freed
 
 
+def _tend_sweep() -> list:
+    """창 지키기(3분마다)에서 막힌 계정을 30분에 한 번 다시 읽어, 실제로 열린 막힘을 걷는다.
+
+    sweep_stale_blocks 는 usage_alert.py 가 부르는데 그 예약 작업은 윈도우 서버와 맥에만 있다. 본체에는
+    창 지키기뿐이라 아무도 안 불렀고, 막힘은 기기끼리 합칠 때 늦은 시각이 이겨서(prune_blocked) 다른 기기가
+    풀어도 본체 기록은 남는다(2026-12-17 C: 초기화권으로 살아난 계정이 본체에서 하루 반 막혀 있었다).
+    30분 간격과 '막힌 계정만 조회' 는 sweep_stale_blocks 가 지킨다. 실패해도 창 지키기는 계속한다.
+    """
+    try:
+        freed = sweep_stale_blocks()
+    except Exception as exc:
+        log(f"막힌 계정 다시 읽기 실패(무시): {type(exc).__name__}")
+        return []
+    if freed:
+        log("창 지키기: 실제로 열린 계정 막힘을 걷음 " + ", ".join(freed))
+    return freed
+
+
 def _pick_or_revive(state: dict, exclude: str | None, bucket=None, strict: bool = False,
                     below: float = PREEMPT_PCT):
     """갈아탈 계정 하나. 없으면 낡은 칸 막힘을 실제 사용량으로 한 번 검증하고 다시 고른다.
@@ -2799,6 +2817,7 @@ def main():
         # 떠 있는 사람 창의 칸이 바닥났으면 갈아끼운다(주기 작업용, 창 없으면 조회 0).
         if env_token_mode():
             _tend_env_token()  # 맥: 지금 계정 출입증이 곧 끝나면 봇이 몰리기 전에 미리 갱신
+        _tend_sweep()
         return tend_windows()
     if argv[0] == "--slot-ensure":
         # 창이 그 자리로 막 옮겨 왔을 때 배경에서 부른다: 자리 계정이 그 칸에서 바닥이면 갈아끼운다.

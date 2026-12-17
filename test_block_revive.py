@@ -147,6 +147,37 @@ def main():
             freed = claude_pool._revive_account_blocks(s, {"C": usage(10.0, None, 0.0, now + 3 * 86400)}, probe=False)
             check("(2-2) 접근 차단 24시간 막힘은 주간 값이 낮아도 안 푼다", freed == [] and st.is_blocked(s, "C"), freed)
 
+            # (7-2) 본체의 주기 작업은 창 지키기(--tend)뿐이다. 거기서 막힌 계정 다시 읽기를 부른다
+            setup(tmp, ["A", "B", "C"])
+            blocked_state("C", week, fable_until=week)
+            uc.get_usage_for = lambda path, **kw: table.get(Path(path).stem)
+            real_tend, real_env, real_argv = claude_pool.tend_windows, claude_pool.env_token_mode, sys.argv
+            claude_pool.tend_windows = lambda: 0
+            claude_pool.env_token_mode = lambda: False
+            sys.argv = ["claude_pool.py", "--tend"]
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    rc = claude_pool.main()
+            finally:
+                claude_pool.tend_windows, claude_pool.env_token_mode, sys.argv = real_tend, real_env, real_argv
+                uc.get_usage_for = real_get
+            s = st.load_state()
+            check("(7-2) 창 지키기 한 번에 C 막힘이 걷힌다", rc == 0 and not st.is_blocked(s, "C"), (rc, s.get("blocked")))
+            # 다시 읽기가 오류를 내도 창 지키기는 끝까지 돈다
+            real_sweep = claude_pool.sweep_stale_blocks
+            def boom(*a, **k): raise RuntimeError("x")
+            claude_pool.sweep_stale_blocks = boom
+            claude_pool.tend_windows = lambda: 7
+            claude_pool.env_token_mode = lambda: False
+            sys.argv = ["claude_pool.py", "--tend"]
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    rc = claude_pool.main()
+            finally:
+                claude_pool.sweep_stale_blocks = real_sweep
+                claude_pool.tend_windows, claude_pool.env_token_mode, sys.argv = real_tend, real_env, real_argv
+            check("(7-2) 다시 읽기가 실패해도 창 지키기 결과는 그대로 돌려준다", rc == 7, rc)
+
             from datetime import datetime, timezone
             iso = lambda e: datetime.fromtimestamp(e, timezone.utc).isoformat()
             lim = lambda wk, fb, reset=week: {"weekly": {"pct": wk, "resetsAt": iso(reset)},
