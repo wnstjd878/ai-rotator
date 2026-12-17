@@ -423,36 +423,84 @@ def read_label(label: str) -> dict:
     return with_page(label, lambda pg: _read_one(pg, label))
 
 
-def unblock_after_claim(label: str) -> bool:
-    """초기화권을 쓴 계정의 순환기 막힘 기록(계정 전체 + 모델 칸)을 지운다. 지웠으면 True.
+def _iso_epoch(text) -> float | None:
+    try:
+        from datetime import datetime
+        return datetime.fromisoformat(str(text).replace("Z", "+00:00")).timestamp()
+    except Exception:
+        return None
 
+
+def unblock_after_claim(label: str, limits: dict | None) -> dict:
+    """초기화권을 쓴 계정의 순환기 막힘 기록 중 **방금 다시 읽은 사용량으로 열린 것만** 지운다.
+
+    돌려주는 값: {"account": 계정 막힘을 풀었나, "buckets": [푼 모델 칸], "still": 병합 뒤에도 남은 막힘 설명}.
     2026-12-17 실사고: C 에 초기화권을 써서 주간 48%·Fable 0% 가 됐는데 순환기에는 '12/18 08:00 까지 막힘' 이
     남아, 초기화가 가장 이른 계정인데도 하루 반 동안 안 쓰였다. 막힘 해제 시각은 막던 순간의 초기화 시각이라
     초기화권으로 한도가 돌아와도 저절로 안 바뀐다.
-    푸는 쪽이라 틀려도 손해가 작다. 아직 찬 칸이 있으면 다음 사용량 확인이 다시 막는다.
-    실패해도 초기화권 쓰기 결과를 바꾸지 않는다(주기 작업 sweep_stale_blocks 가 30분 안에 다시 본다).
+    통째로 지우지 않는다(코덱스 검수 2026-12-17): Fable 만 돌려주는 초기화권이 다른 칸 막힘이나
+    조직 차단(403) 막힘까지 지우면 못 쓰는 계정으로 요청이 간다. 판단은 주기 작업과 같은 함수
+    (claude_pool._revive_account_blocks, _open_scoped_seen)에 맡긴다. `limits` 는 read_label 의 limits.
+    사용량을 못 읽었으면 아무것도 안 지운다. 그때는 주기 작업 sweep_stale_blocks 가 30분 안에 다시 본다.
+    다른 기기와 같이 보는 기록을 못 지웠으면 병합 때 막힘이 되살아난다. 그래서 저장 뒤에 다시 병합해 보고
+    남은 것을 still 에 적는다(지웠다고만 하지 않는다).
     """
+    out = {"account": False, "buckets": [], "still": ""}
+    wk = ((limits or {}).get("weekly") or {})
+    if wk.get("pct") is None:
+        out["still"] = "사용량을 못 읽어 막힘 기록을 그대로 둠"
+        return out
     try:
         import pool_state as st
-        with st.with_lock():
-            s = st.prune_blocked(st.load_state())
-            st.clear_blocked_label(s, label)
-            st._push_history(s, label, "unblocked", "초기화권 사용, 막힘 기록 지움")
-            st.save_state(s)
-        return True
+        import claude_pool
+        import usage_check
+        usage = {"weekly_pct": float(wk["pct"]), "session_pct": None,
+                 "weekly_reset": _iso_epoch(wk.get("resetsAt")), "session_reset": None, "scoped": {}}
+        fb = ((limits or {}).get("fable") or {})
+        if fb.get("pct") is not None:
+            usage["scoped"]["Fable"] = {"pct": float(fb["pct"]), "reset": _iso_epoch(fb.get("resetsAt"))}
+        real = claude_pool.usage_check
+        claude_pool.usage_check = real or usage_check
+        try:
+            with st.with_lock():
+                s = st.prune_blocked(st.load_state())
+                was = dict(s.get("weekly_reset") or {})   # 초기화권이 주간 초기화 시각을 옮겼을 때를 위해
+                names = set(st.scoped_blocked_buckets(s, label))   # 계정 막힘을 풀 때 칸도 같이 풀리므로 먼저 적어 둔다
+                freed = claude_pool._revive_account_blocks(s, {label: usage}, probe=False, weekly_was=was)
+                out["account"] = label in freed
+                claude_pool._open_scoped_seen(s, label, usage)
+                out["buckets"] = sorted(names - set(st.scoped_blocked_buckets(s, label)))
+                if out["account"] or out["buckets"]:
+                    st._push_history(s, label, "unblocked", "초기화권 사용, 다시 읽은 사용량으로 열린 막힘을 지움")
+                st.save_state(s)
+        finally:
+            claude_pool.usage_check = real
+        s2 = st.prune_blocked(st.load_state())   # 같이 보는 기록과 다시 병합해 본다
+        left = []
+        if out["account"] and st.is_blocked(s2, label):
+            left.append("계정 막힘")
+            out["account"] = False
+        back = [n for n in out["buckets"] if st.is_scoped_blocked(s2, label, n)]
+        if back:
+            left.append("칸 막힘 " + ", ".join(back))
+            out["buckets"] = [n for n in out["buckets"] if n not in back]
+        if left:
+            out["still"] = "다른 기기와 같이 보는 기록을 못 지워 되살아남: " + ", ".join(left)
     except Exception as e:
-        print(f"[reset_credits] {label}: 순환기 막힘 기록을 못 지웠습니다({type(e).__name__})")
-        return False
+        out["still"] = f"막힘 기록을 못 지움({type(e).__name__})"
+    if out["still"]:
+        print(f"[reset_credits] {label}: {out['still']}")
+    return out
 
 
 def main(argv: list[str]) -> int:
+    claimed = None   # 이번에 초기화권을 실제로 쓴 계정. 다시 읽은 사용량으로 순환기 막힘을 푼다
     if argv[:1] == ["--claim"]:
         if len(argv) != 3 or argv[1] not in labels():
             print(json.dumps({"ok": False, "why": "사용: --claim <라벨> <초기화권 번호>"}, ensure_ascii=False)); return 2
         r = with_page(argv[1], lambda pg: _claim_one(pg, argv[1], argv[2]))
-        if isinstance(r, dict) and r.get("ok"):
-            r["unblocked"] = unblock_after_claim(argv[1])
         print("CLAIM " + json.dumps(r, ensure_ascii=False), flush=True)
+        claimed = argv[1] if isinstance(r, dict) and r.get("ok") else None
         argv = [argv[1]]   # 그 계정만 다시 읽어 파일에 반영
     try:
         if LOCK.exists() and time.time() - LOCK.stat().st_mtime < 900:
@@ -471,6 +519,9 @@ def main(argv: list[str]) -> int:
                 continue
             r = read_label(lab)
             r["at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+            if lab == claimed:
+                ub = unblock_after_claim(lab, r.get("limits") if r.get("ok") else None)
+                print("UNBLOCK " + json.dumps(ub, ensure_ascii=False), flush=True)
             prev = data["accounts"].get(lab) or {}
             if not r.get("ok") and prev.get("ok") and not r.get("wrongAccount"):   # 실패면 지난 값은 남기고 이유만 붙인다
                 prev = dict(prev, why=r.get("why", ""), failAt=r["at"])

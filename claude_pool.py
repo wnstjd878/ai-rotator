@@ -1369,7 +1369,8 @@ def _revive_scoped(state: dict, bucket=None, below: float = PREEMPT_PCT) -> list
 
 
 def _revive_account_blocks(state: dict, usages: dict | None = None,
-                           probe: bool = True, below: float = PREEMPT_PCT) -> list:
+                           probe: bool = True, below: float = PREEMPT_PCT,
+                           weekly_was: dict | None = None) -> list:
     """계정 전체 막힘 중 **실제로는 이미 풀린 것**을 푼다. 푼 계정 목록.
 
     막을 때 붙이는 식힘 시간은 고정값(기본 5시간)이라 실제보다 훨씬 길게 잡힌다.
@@ -1406,7 +1407,7 @@ def _revive_account_blocks(state: dict, usages: dict | None = None,
         wk, se = u.get("weekly_pct"), u.get("session_pct")
         if wk is None:
             continue
-        if se is None and not _weekly_block(until, u, now):
+        if se is None and not _weekly_block(until, u, now, (weekly_was or {}).get(label)):
             continue    # 5시간 값을 못 읽었고 5시간 한도로 막았을 수 있다. 모르는 것은 열린 것으로 보지 않는다
         if float(wk) >= below or (se is not None and float(se) >= below):
             continue    # 찼거나, 창 지키기가 미리 넘긴 문턱 위다(풀면 되돌림이 도로 끌고 온다)
@@ -1421,28 +1422,29 @@ def _revive_account_blocks(state: dict, usages: dict | None = None,
     return freed
 
 
-SESSION_WINDOW = 5 * 3600   # 5시간 한도 창. 이보다 길게 남은 막힘은 5시간 한도로 건 것일 수 없다
-
-
-def _weekly_block(until, usage: dict, now: float) -> bool:
+def _weekly_block(until, usage: dict, now: float, also=None) -> bool:
     """5시간 값이 안 읽힐 때, 이 막힘이 주간 한도로 건 것인지(그러면 주간 값만으로 풀어도 된다).
 
     2026-12-17 실사고: 다섯 계정 모두 5시간 값이 비어 와서(1년 토큰) 위 조건이 매번 건너뛰었고,
     초기화권으로 주간 48% 가 된 C 가 '12/18 08:00 까지 막힘' 으로 하루 반을 놀았다.
-    막힘 해제 시각이 주간 초기화 시각과 같거나, 5시간 창보다 길게 남았으면 주간 막힘이다.
-    짧은 막힘(5시간 한도·로그인 거절 15분·이 기계만 막힘)은 여기서 풀지 않는다.
+    **막힘 해제 시각이 주간 초기화 시각과 같을 때만** 주간 막힘으로 본다. 주간 한도로 막을 때는 해제 시각을
+    주간 초기화 시각으로 적기 때문이다. 남은 시간이 길다는 것만으로는 판단하지 않는다. 같은 칸에
+    조직이 접근을 막은 계정의 24시간 막힘(BARRED_COOLDOWN, 403)도 적혀서, 길이로 가르면 그 계정을
+    다시 후보에 넣는다(코덱스 검수 2026-12-17). 5시간 한도·로그인 거절 15분·이 기계만 막힘도 안 푼다.
+    `also`: 주간 초기화 시각으로 볼 값 하나 더(초기화권을 쓰기 전에 기억해 둔 시각).
     """
     try:
         until = float(until)
     except (TypeError, ValueError):
         return False
-    try:
-        wr = float(usage.get("weekly_reset") or 0)
-    except (TypeError, ValueError):
-        wr = 0.0
-    if wr and abs(until - wr) <= 600:
-        return True
-    return until - now > SESSION_WINDOW + 600
+    for raw in (usage.get("weekly_reset"), also):
+        try:
+            wr = float(raw or 0)
+        except (TypeError, ValueError):
+            continue
+        if wr and abs(until - wr) <= 600:
+            return True
+    return False
 
 
 def _open_scoped_seen(state: dict, label: str, usage: dict, below: float = PREEMPT_PCT) -> list:

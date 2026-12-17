@@ -140,23 +140,93 @@ def main():
                   (freed, s.get("blocked"), s.get("scoped_blocked")))
             uc.get_usage_for = real_get
 
-            # (8) 초기화권을 쓴 직후 그 계정의 막힘 기록을 지운다
+            # (2-2) 조직이 접근을 막은 계정의 24시간 막힘(403). 길게 남았어도 주간 막힘이 아니므로 안 푼다
+            setup(tmp, ["A", "B", "C"])
+            s = blocked_state("C", now + 24 * 3600)
+            s["weekly_reset"] = {"C": now + 3 * 86400}
+            freed = claude_pool._revive_account_blocks(s, {"C": usage(10.0, None, 0.0, now + 3 * 86400)}, probe=False)
+            check("(2-2) 접근 차단 24시간 막힘은 주간 값이 낮아도 안 푼다", freed == [] and st.is_blocked(s, "C"), freed)
+
+            from datetime import datetime, timezone
+            iso = lambda e: datetime.fromtimestamp(e, timezone.utc).isoformat()
+            lim = lambda wk, fb, reset=week: {"weekly": {"pct": wk, "resetsAt": iso(reset)},
+                                              "fable": {"pct": fb, "resetsAt": iso(reset)}}
+
+            # (8) 초기화권을 쓴 직후: 다시 읽은 사용량으로 열린 막힘만 지운다
             setup(tmp, ["A", "B", "C"])
             blocked_state("C", week, fable_until=week, others={"B": {"Fable": week}})
-            ok = reset_credits.unblock_after_claim("C")
+            with contextlib.redirect_stdout(io.StringIO()):
+                ub = reset_credits.unblock_after_claim("C", lim(48, 0))
             s = st.load_state()
-            check("(8) 초기화권 쓴 계정의 계정 막힘·칸 막힘이 지워진다",
-                  ok and not st.is_blocked(s, "C") and not st.is_scoped_blocked(s, "C", "Fable"),
-                  (ok, s.get("blocked"), s.get("scoped_blocked")))
+            check("(8) 주간·Fable 이 돌아온 계정은 계정 막힘·Fable 칸 막힘이 지워진다",
+                  ub["account"] and ub["buckets"] == ["Fable"] and not ub["still"]
+                  and not st.is_blocked(s, "C") and not st.is_scoped_blocked(s, "C", "Fable"),
+                  (ub, s.get("blocked"), s.get("scoped_blocked")))
             check("(8) 다른 계정의 막힘은 그대로다", st.is_scoped_blocked(s, "B", "Fable"), s.get("scoped_blocked"))
 
-            # (9) --claim 흐름: 성공했을 때만 막힘을 지운다(실제 요청·크롬 없이)
+            # (8-2) Fable 만 돌려주는 초기화권: 주간이 아직 찼으면 계정 막힘은 두고 Fable 칸만 푼다. 다른 칸도 그대로
+            setup(tmp, ["A", "B", "C"])
+            s = blocked_state("C", week, fable_until=week)
+            s["scoped_blocked"]["C"]["Opus"] = week
+            st.save_state(s)
+            with contextlib.redirect_stdout(io.StringIO()):
+                ub = reset_credits.unblock_after_claim("C", lim(100, 0))
+            s = st.load_state()
+            check("(8-2) 주간이 찬 채면 계정 막힘은 그대로 두고 Fable 칸만 푼다",
+                  not ub["account"] and ub["buckets"] == ["Fable"] and st.is_blocked(s, "C")
+                  and not st.is_scoped_blocked(s, "C", "Fable"), (ub, s.get("blocked"), s.get("scoped_blocked")))
+            check("(8-2) 초기화권이 안 돌려준 칸(Opus)의 막힘은 그대로다", st.is_scoped_blocked(s, "C", "Opus"), s.get("scoped_blocked"))
+
+            # (8-3) 접근 차단(403) 24시간 막힘은 초기화권을 써도 안 지운다
+            setup(tmp, ["A", "B", "C"])
+            s = blocked_state("C", now + 24 * 3600)
+            s["weekly_reset"] = {"C": now + 3 * 86400}      # 기억해 둔 주간 초기화는 막힘 해제 시각과 다르다
+            st.save_state(s)
+            with contextlib.redirect_stdout(io.StringIO()):
+                ub = reset_credits.unblock_after_claim("C", lim(10, 0, now + 3 * 86400))
+            check("(8-3) 접근 차단 막힘은 초기화권을 써도 그대로다",
+                  not ub["account"] and st.is_blocked(st.load_state(), "C"), ub)
+
+            # (8-4) 초기화권이 주간 초기화 시각을 옮긴 경우: 쓰기 전에 기억해 둔 시각과 같으면 주간 막힘으로 본다
+            setup(tmp, ["A", "B", "C"])
+            blocked_state("C", week, fable_until=week)      # weekly_reset 기억 = week
+            with contextlib.redirect_stdout(io.StringIO()):
+                ub = reset_credits.unblock_after_claim("C", lim(0, 0, now + 7 * 86400))
+            check("(8-4) 주간 초기화 시각이 옮겨져도 쓰기 전 시각으로 건 막힘을 푼다",
+                  ub["account"] and not st.is_blocked(st.load_state(), "C"), ub)
+
+            # (8-5) 사용량을 못 읽었으면 아무것도 안 지우고 이유를 남긴다
+            setup(tmp, ["A", "B", "C"])
+            blocked_state("C", week, fable_until=week)
+            with contextlib.redirect_stdout(io.StringIO()):
+                ub = reset_credits.unblock_after_claim("C", None)
+            check("(8-5) 사용량을 못 읽으면 그대로 두고 이유를 적는다",
+                  not ub["account"] and ub["still"] and st.is_blocked(st.load_state(), "C"), ub)
+
+            # (8-6) 다른 기기와 같이 보는 기록을 못 지워 병합 때 되살아나면 풀었다고 하지 않는다
+            setup(tmp, ["A", "B", "C"])
+            blocked_state("C", week, fable_until=week)
+            real_prune = st.prune_blocked
+            def stuck(state, now=None):
+                state = real_prune(state, now)
+                b = dict(state.get("blocked") or {}); b["C"] = week; state["blocked"] = b
+                return state
+            st.prune_blocked = stuck
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    ub = reset_credits.unblock_after_claim("C", lim(48, 0))
+            finally:
+                st.prune_blocked = real_prune
+            check("(8-6) 병합 뒤 막힘이 되살아나면 account 를 거짓으로 하고 이유를 적는다",
+                  not ub["account"] and "되살아남" in ub["still"], ub)
+
+            # (9) --claim 흐름: 성공했을 때만, 다시 읽은 사용량으로 막힘을 지운다(실제 요청·크롬 없이)
             real_with, real_read, real_out, real_lock, real_labels = (
                 reset_credits.with_page, reset_credits.read_label, reset_credits.OUT, reset_credits.LOCK, reset_credits.labels)
             reset_credits.OUT = Path(tmp) / "reset_credits.json"
             reset_credits.LOCK = Path(tmp) / "reset_credits.lock"
             reset_credits.labels = lambda: ["A", "B", "C"]
-            reset_credits.read_label = lambda lab: {"ok": True, "left": 0}
+            reset_credits.read_label = lambda lab: {"ok": True, "left": 0, "limits": lim(48, 0)}
             try:
                 for result, want_clear in (({"ok": True, "status": 200, "result": "reset"}, True),
                                            ({"ok": False, "why": "쓰지 않았습니다.", "blocked": True}, False)):
