@@ -431,6 +431,10 @@ def _iso_epoch(text) -> float | None:
         return None
 
 
+CLAIM_LOCK_WAIT = 120   # 초기화권을 쓴 뒤 다른 읽기 실행이 끝나기를 기다리는 상한(초)
+CLAIM_LOCK_STEP = 3
+
+
 def unblock_after_claim(label: str, limits: dict | None) -> dict:
     """초기화권을 쓴 계정의 순환기 막힘 기록 중 **방금 다시 읽은 사용량으로 열린 것만** 지운다.
 
@@ -447,14 +451,16 @@ def unblock_after_claim(label: str, limits: dict | None) -> dict:
     """
     out = {"account": False, "buckets": [], "still": ""}
     wk = ((limits or {}).get("weekly") or {})
-    if wk.get("pct") is None:
+    fb0 = ((limits or {}).get("fable") or {})
+    if wk.get("pct") is None and fb0.get("pct") is None:
         out["still"] = "사용량을 못 읽어 막힘 기록을 그대로 둠"
         return out
     try:
         import pool_state as st
         import claude_pool
         import usage_check
-        usage = {"weekly_pct": float(wk["pct"]), "session_pct": None,
+        # 주간 값을 못 읽었으면 None 으로 둔다. 그러면 계정 막힘은 그대로 두고 읽힌 칸(Fable)만 푼다
+        usage = {"weekly_pct": None if wk.get("pct") is None else float(wk["pct"]), "session_pct": None,
                  "weekly_reset": _iso_epoch(wk.get("resetsAt")), "session_reset": None, "scoped": {}}
         fb = ((limits or {}).get("fable") or {})
         if fb.get("pct") is not None:
@@ -503,7 +509,12 @@ def main(argv: list[str]) -> int:
         claimed = argv[1] if isinstance(r, dict) and r.get("ok") else None
         argv = [argv[1]]   # 그 계정만 다시 읽어 파일에 반영
     try:
-        if LOCK.exists() and time.time() - LOCK.stat().st_mtime < 900:
+        # 초기화권을 방금 썼으면 다른 실행이 끝나기를 기다렸다가 다시 읽는다. 그냥 끝내면 순환기 막힘을 못 푼다
+        # (코덱스 검수 2026-12-17). 기다려도 안 끝나면 그대로 읽는다(같은 계정 크롬이 떠 있으면 그 창에 붙는다)
+        waited = 0
+        while claimed and waited < CLAIM_LOCK_WAIT and LOCK.exists() and time.time() - LOCK.stat().st_mtime < 900:
+            time.sleep(CLAIM_LOCK_STEP); waited += CLAIM_LOCK_STEP
+        if not claimed and LOCK.exists() and time.time() - LOCK.stat().st_mtime < 900:
             print("[reset_credits] 이미 도는 중"); return 0
         LOCK.write_text(str(os.getpid()), encoding="utf-8")
     except Exception:

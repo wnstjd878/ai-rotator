@@ -203,6 +203,16 @@ def main():
             check("(8-5) 사용량을 못 읽으면 그대로 두고 이유를 적는다",
                   not ub["account"] and ub["still"] and st.is_blocked(st.load_state(), "C"), ub)
 
+            # (8-7) 주간 값은 못 읽고 Fable 값만 읽힌 경우: 계정 막힘은 두고 Fable 칸만 푼다
+            setup(tmp, ["A", "B", "C"])
+            blocked_state("C", week, fable_until=week)
+            with contextlib.redirect_stdout(io.StringIO()):
+                ub = reset_credits.unblock_after_claim("C", {"fable": {"pct": 0, "resetsAt": iso(week)}})
+            s = st.load_state()
+            check("(8-7) Fable 값만 읽혀도 Fable 칸은 풀고 계정 막힘은 그대로 둔다",
+                  not ub["account"] and ub["buckets"] == ["Fable"] and st.is_blocked(s, "C")
+                  and not st.is_scoped_blocked(s, "C", "Fable"), (ub, s.get("blocked"), s.get("scoped_blocked")))
+
             # (8-6) 다른 기기와 같이 보는 기록을 못 지워 병합 때 되살아나면 풀었다고 하지 않는다
             setup(tmp, ["A", "B", "C"])
             blocked_state("C", week, fable_until=week)
@@ -239,6 +249,28 @@ def main():
                     cleared = not st.is_blocked(s, "C")
                     check(f"(9) 초기화권 쓰기 {'성공' if want_clear else '거절'}이면 막힘을 {'지운다' if want_clear else '그대로 둔다'}",
                           cleared == want_clear, s.get("blocked"))
+                # (9-2) 다른 읽기 실행이 대기 파일을 쥐고 있어도 초기화권을 쓴 뒤에는 다시 읽고 막힘을 푼다
+                setup(tmp, ["A", "B", "C"])
+                blocked_state("C", week, fable_until=week)
+                reset_credits.with_page = lambda lab, fn: {"ok": True, "status": 200, "result": "reset"}
+                reset_credits.LOCK.write_text("999999", encoding="utf-8")
+                wait0, step0 = reset_credits.CLAIM_LOCK_WAIT, reset_credits.CLAIM_LOCK_STEP
+                reset_credits.CLAIM_LOCK_WAIT, reset_credits.CLAIM_LOCK_STEP = 0.2, 0.1
+                try:
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        reset_credits.main(["--claim", "C", "g1"])
+                finally:
+                    reset_credits.CLAIM_LOCK_WAIT, reset_credits.CLAIM_LOCK_STEP = wait0, step0
+                check("(9-2) 다른 실행이 도는 중이어도 초기화권 쓴 계정의 막힘을 푼다",
+                      not st.is_blocked(st.load_state(), "C"), st.load_state().get("blocked"))
+                # 초기화권을 안 쓴 평소 실행은 예전처럼 겹치면 그냥 끝난다
+                reset_credits.LOCK.write_text("999999", encoding="utf-8")
+                calls = []
+                reset_credits.read_label = lambda lab: calls.append(lab) or {"ok": True, "left": 0, "limits": lim(48, 0)}
+                with contextlib.redirect_stdout(io.StringIO()):
+                    reset_credits.main(["C"])
+                check("(9-2) 평소 읽기는 다른 실행이 도는 중이면 읽지 않고 끝난다", calls == [], calls)
+                reset_credits.LOCK.unlink()
             finally:
                 (reset_credits.with_page, reset_credits.read_label, reset_credits.OUT,
                  reset_credits.LOCK, reset_credits.labels) = real_with, real_read, real_out, real_lock, real_labels
