@@ -820,8 +820,9 @@ def new_window(bucket: str | None) -> tuple:
     # 하면 7초가 걸렸다). 그 계정이 바닥인지는 표시 때 배경 확인(--slot-ensure)과 3분 주기 창 지키기가 본다.
     seated = False
     try:
-        seated = bool(bucket and enabled() and stored_labels(bucket) and slot_current(st.load_state(), bucket)
-                      and _load(live_path(bucket)) is not None)
+        seat = slot_current(st.load_state(), bucket) if (bucket and enabled() and stored_labels(bucket)) else None
+        # 자리 계정의 구독이 끝났으면(또는 손으로 뺀 계정이면) 빠른 길을 쓰지 않는다. 아래 prepare 가 쓸 수 있는 계정으로 바꾼다
+        seated = bool(seat and seat not in st.retired_labels() and _load(live_path(bucket)) is not None)
     except Exception:
         seated = False
     rc, path = (0, str(slot_dir(bucket))) if seated else prepare(bucket, reclaim=True)

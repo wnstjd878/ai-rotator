@@ -777,7 +777,7 @@ def ensure_usable(model: str | None = None, *, bucket: str | None = None,
             # 이쪽은 끝난 계정으로 켜는 것이라 창을 켜는 코드(ccauto)가 이 값을 받으면 켜지 않는다
             return ENSURE_ENDED
         if left is RETIRED_SWITCH_FAIL:
-            return 1
+            return ENSURE_ENDED   # 못 옮겼다. 여전히 구독이 끝난 계정이므로 창을 켜지 않게 같은 코드를 준다
         reclaimed = left or reclaimed
         # 다음 계정도 이미 소진돼 있을 수 있다. 쓸 만한 계정이 나올 때까지 이어서 건너뛴다.
         last_resort = False

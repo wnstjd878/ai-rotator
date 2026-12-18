@@ -317,6 +317,22 @@ def main():
                 with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                     rc_end = claude_pool.ensure_usable(None)
                 check("켜기 직전 확인은 끝난 계정뿐이면 전용 종료 코드(4)를 돌려준다", rc_end == claude_pool.ENSURE_ENDED == 4, rc_end)
+                # 새 창(AI 오피스 터미널): 자리 계정의 구독이 끝났으면 조회 없는 빠른 길을 쓰지 않고 자리를 다시 준비한다
+                import slot_pool as sp
+                keep = (sp.seed_store, sp.enabled, sp.stored_labels, sp.slot_current, sp._load, sp.prepare, sp.windows_enabled)
+                went = []
+                sp.seed_store = lambda b: None; sp.enabled = lambda: True; sp.stored_labels = lambda b: ["A", "E"]
+                sp._load = lambda p: {"x": 1}; sp.windows_enabled = lambda: False
+                sp.prepare = lambda b, reclaim=True: went.append(b) or (0, "prepared")
+                try:
+                    sp.slot_current = lambda s_, b: "E"
+                    r1 = sp.new_window("fable")
+                    sp.slot_current = lambda s_, b: "A"
+                    r2 = sp.new_window("fable")
+                finally:
+                    (sp.seed_store, sp.enabled, sp.stored_labels, sp.slot_current, sp._load, sp.prepare, sp.windows_enabled) = keep
+                check("새 창은 자리 계정의 구독이 끝났으면 자리를 다시 준비한다(끝난 계정 자격을 복사하지 않음)",
+                      r1 == (0, "prepared") and went == ["fable"] and r2[1] != "prepared", (r1, r2, went))
                 seen = {}
                 claude_pool._pick_account = lambda s_, exclude=None, bucket=None, strict=False: seen.update(strict=strict) or "A"
                 claude_pool._switch = lambda nxt, leaving=None: False
@@ -324,6 +340,8 @@ def main():
                     check("자격 전환이 실패하면 실패로 돌려준다",
                           claude_pool._leave_retired(state, None, strict=True) is claude_pool.RETIRED_SWITCH_FAIL)
                 check("창 지키기에서는 창의 칸을 다 만족하는 계정만 고르게 넘긴다", seen.get("strict") is True, seen)
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    check("전환이 실패해도 끝난 계정으로 켜지 않게 같은 종료 코드(4)를 준다", claude_pool.ensure_usable(None) == 4)
                 import slot_pool
                 check("구독이 끝난 계정은 창도 붙들지 않는다", slot_pool.window_can_keep(st.load_state(), "E", slot_pool.BUCKETS[0]) is False)
             finally:
