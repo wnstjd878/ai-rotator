@@ -253,14 +253,16 @@ def _read_sub(pg, org: dict, label: str) -> dict | None:
     """
     try:
         import sub_state
-        r = pg.evaluate("async u=>{const r=await fetch(u);let j=null;try{j=await r.json()}catch(e){};return [r.status,j]}",
+        # 15초 안에 안 오면 끊는다. 이 조회가 늘어지면 뒤의 사용량 조회·초기화권 뒤 막힘 풀기까지 멈춘다(코덱스 검수 2026-12-19)
+        r = pg.evaluate("async u=>{const c=new AbortController();const t=setTimeout(()=>c.abort(),15000);try{const r=await fetch(u,{signal:c.signal});let j=null;try{j=await r.json()}catch(e){};return [r.status,j]}catch(e){return [0,null]}finally{clearTimeout(t)}}",
                         f"/api/organizations/{org['uuid']}/subscription_details")
         details = r[1] if r[0] == 200 and isinstance(r[1], dict) else None
-        rec = sub_state.classify(org, details)
-        if rec["state"] == "unknown":
-            rec = sub_state.classify(org, details, sub_state.probe(label))
+        rec = sub_state.classify(org, details, details_status=r[0])
+        if rec["state"] == "unknown" and r[0] in (200, 404):   # 플랜도 구독도 안 보일 때만 토큰으로 불러 본다
+            rec = sub_state.classify(org, details, sub_state.probe(label), details_status=r[0])
         return rec
-    except Exception:
+    except Exception as exc:
+        print(f"[reset_credits] {label}: 구독 상태를 못 읽음({type(exc).__name__})")
         return None
 
 
@@ -554,8 +556,8 @@ def main(argv: list[str]) -> int:
                 try:
                     import sub_state
                     r["sub"] = sub_state.record(lab, r["sub"])
-                except Exception:
-                    pass
+                except Exception as exc:
+                    print(f"[reset_credits] {lab}: 구독 상태를 못 적음({type(exc).__name__})")
             if lab == claimed:
                 ub = unblock_after_claim(lab, r.get("limits") if r.get("ok") else None)
                 print("UNBLOCK " + json.dumps(ub, ensure_ascii=False), flush=True)

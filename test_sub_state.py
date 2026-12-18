@@ -44,16 +44,26 @@ def main():
     check("토큰 호출을 못 해 봤으면 끝남으로 보지 않는다", ss.classify(FREE, None, None, now=NOW)["state"] == "unknown")
     check("플랜이 안 보여도 구독 상태가 살아 있으면 구독 중", ss.classify(FREE, {"status": "active"}, 403, now=NOW)["state"] == "active")
     check("조직을 못 읽었으면 토큰이 거절돼도 끝남으로 보지 않는다", ss.classify(None, None, 403, now=NOW)["state"] == "unknown")
+    check("구독 상세 조회가 실패(500)했으면 토큰이 거절돼도 끝남으로 보지 않는다",
+          ss.classify(FREE, None, 403, now=NOW, details_status=500)["state"] == "unknown")
+    check("구독 상세 조회가 끊겼으면(0) 토큰이 거절돼도 끝남으로 보지 않는다",
+          ss.classify(FREE, None, 401, now=NOW, details_status=0)["state"] == "unknown")
+    check("구독이 없다는 응답(404)이면 토큰 거절과 합쳐 끝남",
+          ss.classify(FREE, None, 401, now=NOW, details_status=404)["state"] == "ended")
 
     # ---- ended_labels ----
     data = {"labels": {"A": {"state": "active", "at": NOW}, "E": {"state": "ended", "at": NOW}}}
-    check("끝난 계정만 뺀다", ss.ended_labels(NOW, data) == ["E"])
+    check("끝난 계정만 뺀다", ss.ended_labels(NOW, data, known=["A", "E"]) == ["E"])
     data = {"labels": {"A": {"state": "active", "at": NOW}, "E": {"state": "ending", "ends_at": NOW + 100, "at": NOW}}}
-    check("해지 예약은 끝나는 시각 전에는 빼지 않는다", ss.ended_labels(NOW, data) == [])
-    check("해지 예약은 끝나는 시각부터 뺀다", ss.ended_labels(NOW + 100, data) == ["E"])
+    check("해지 예약은 끝나는 시각 전에는 빼지 않는다", ss.ended_labels(NOW, data, known=["A", "E"]) == [])
+    check("해지 예약은 끝나는 시각부터 뺀다", ss.ended_labels(NOW + 100, data, known=["A", "E"]) == ["E"])
     data = {"labels": {x: {"state": "ended", "at": NOW} for x in "ABC"}}
-    check("전부 끝났다고 나오면 응답 꼴이 바뀐 것으로 보고 아무도 빼지 않는다", ss.ended_labels(NOW, data) == [])
-    check("기록이 없으면 아무도 빼지 않는다", ss.ended_labels(NOW, {"labels": {}}) == [])
+    check("등록된 계정이 전부 끝났다고 나오면 응답 꼴이 바뀐 것으로 보고 아무도 빼지 않는다",
+          ss.ended_labels(NOW, data, known=["A", "B", "C"]) == [])
+    two = {"labels": {x: {"state": "ended", "at": NOW} for x in "AB"}}
+    check("기록 없는 계정이 섞여 있으면 끝난 계정은 그대로 뺀다",
+          ss.ended_labels(NOW, two, known=["A", "B", "C"]) == ["A", "B"], ss.ended_labels(NOW, two, known=["A", "B", "C"]))
+    check("기록이 없으면 아무도 빼지 않는다", ss.ended_labels(NOW, {"labels": {}}, known=["A", "B"]) == [])
 
     # ---- needs_reread ----
     fresh = {"labels": {"A": {"state": "active", "at": NOW - 60}}}
@@ -114,6 +124,27 @@ def main():
             check("지피티 계정은 라벨이 같아도 이 기록으로 빼지 않는다", st.is_retired({"label": "E"}) is False)
             st.NAMESPACE = "claude"
             check("손으로 적은 retired 는 그대로 듣는다", st.is_retired({"label": "A", "retired": True}) is True)
+            check("구독이 살아 있다고 읽힌 계정은 옛 날짜(retire_at)가 지났어도 빼지 않는다",
+                  st.is_retired({"label": "A", "retire_at": "2000-01-01"}) is False)
+            check("구독 기록이 없는 계정은 retire_at 을 그대로 듣는다",
+                  st.is_retired({"label": "B", "retire_at": "2000-01-01"}) is True)
+            check("구독이 끝난 계정은 retire_at 이 앞날이어도 뺀다",
+                  st.is_retired({"label": "E", "retire_at": "2999-01-01"}) is True)
+
+            # 여러 프로세스가 동시에 적어도 서로의 기록을 지우지 않는다
+            import subprocess
+            code = ("import sys,time,sub_state as ss\nfrom pathlib import Path\nss.FILE=Path(sys.argv[1])\n"
+                    "for i in range(15):\n    ss.record(sys.argv[2]+str(i), {'state':'active','at':time.time()}, share=False)\n")
+            procs = [subprocess.Popen([sys.executable, "-c", code, str(ss.FILE), w], cwd=str(Path(__file__).parent)) for w in ("P", "Q", "R", "S")]
+            codes = [p.wait(120) for p in procs]
+            ss._cache.update(mtime=None, data=None)
+            got = [k for k in ss.load()["labels"] if k[0] in "PQRS"]
+            check("네 프로세스가 동시에 60건을 적어도 하나도 안 사라진다", codes == [0, 0, 0, 0] and len(got) == 60, (codes, len(got)))
+            with ss._locked():
+                data = ss._fresh()
+                for k in got:
+                    data["labels"].pop(k)
+                ss._save(data)
 
             # 다른 머신이 읽은 기록 받기
             newer = {"state": "active", "at": time.time() + 50, "tier": "default_claude_max_5x"}

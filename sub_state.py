@@ -8,7 +8,7 @@
 판정(classify):
       active  유료 플랜이 붙어 있거나 구독 상태가 살아 있음
       ending  해지를 눌러 둠(plan_ending_at 있음). 그 시각까지는 쓰고, 지나면 뺀다
-      ended   claude.ai 에 유료 플랜이 없고 + 구독 상태도 살아 있지 않고 + 그 계정 토큰 호출이 거절(401·403)됨.
+      ended   claude.ai 에 유료 플랜이 없고 + 구독 상세가 읽혔는데(200) 살아 있지 않거나 구독이 없고(404) + 그 계정 토큰 호출이 거절(401·403)됨.
               셋이 다 맞을 때만 끝난 것으로 본다(멀쩡한 계정을 잘못 빼면 그 계정이 논다)
       unknown 그 밖(못 읽음, 신호가 엇갈림). 빼지 않는다
       플랜 내리기(scheduled_downgrade)는 구독이 이어지는 것이라 빼지 않고 등급·날짜만 적는다.
@@ -35,8 +35,11 @@ import socket
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
+
+import pool_state
 
 BASE = Path(__file__).resolve().parent
 FILE = BASE / "sub_state.json"
@@ -58,11 +61,13 @@ def _epoch(text) -> float | None:
 
 
 def classify(org: dict | None, details: dict | None, probe_status: int | None = None,
-             now: float | None = None) -> dict:
+             now: float | None = None, details_status: int | None = 200) -> dict:
     """claude.ai 조직 정보·구독 상세·토큰 호출 결과로 구독 상태 한 건을 만든다.
 
     org: /api/organizations 의 구독 조직(없으면 None), details: subscription_details(못 읽었으면 None),
     probe_status: 그 계정 토큰으로 짧게 불러 본 응답 번호(안 불러 봤으면 None).
+    details_status: 구독 상세 조회의 응답 번호. 200(읽힘)이나 404(구독 없음)일 때만 '끝남'을 인정한다.
+    조회가 잠깐 실패(5xx·429·403)한 것과 토큰 만료가 겹쳤을 때 멀쩡한 계정을 끝난 것으로 적지 않는다(코덱스 검수 2026-12-19).
     """
     org = org if isinstance(org, dict) else {}
     details = details if isinstance(details, dict) else {}
@@ -75,7 +80,7 @@ def classify(org: dict | None, details: dict | None, probe_status: int | None = 
     down = details.get("scheduled_downgrade") if isinstance(details.get("scheduled_downgrade"), dict) else {}
     if paid or live:
         state = "ending" if ends_at else "active"
-    elif org and probe_status in (401, 403):
+    elif org and details_status in (200, 404) and probe_status in (401, 403):
         state = "ended"
     else:
         state = "unknown"
@@ -129,6 +134,41 @@ def _save(data: dict) -> None:
     _cache.update(mtime=None, data=None)
 
 
+def _log(msg: str) -> None:
+    try:
+        with open(BASE / "rotator.log", "a", encoding="utf-8") as fh:
+            fh.write(time.strftime("%Y-%m-%d %H:%M:%S") + " 구독 상태: " + msg + "\n")
+    except OSError:
+        pass
+
+
+@contextmanager
+def _locked(timeout: float = 20):
+    """기록 파일을 고치는 구간을 프로세스끼리 줄 세운다. 창 지키기(3분)·초기화권 조회·AI 오피스가 같이 쓴다.
+
+    잠금 없이 전체를 읽고 바꿔 쓰면 한쪽이 방금 적은 '다시 구독함'이 지워져 그 계정이 계속 빠진다(코덱스 검수 2026-12-19).
+    """
+    fh = open(FILE.with_suffix(".lock"), "a+b")
+    try:
+        fh.seek(0)
+        if os.name == "nt":
+            fh.write(b"0"); fh.flush(); fh.seek(0)
+            pool_state._lock_windows(fh, timeout)
+        else:
+            pool_state._lock_posix(fh, timeout)
+        yield
+    finally:
+        if os.name == "nt":
+            pool_state._unlock_windows(fh)
+        fh.close()
+
+
+def _fresh() -> dict:
+    """잠금 안에서 쓴다. 읽어 둔 값이 아니라 파일을 다시 읽은 사본."""
+    _cache.update(mtime=None, data=None)
+    return json.loads(json.dumps(load()))
+
+
 def _gone(rec: dict, now: float) -> bool:
     if not isinstance(rec, dict):
         return False
@@ -140,14 +180,36 @@ def _gone(rec: dict, now: float) -> bool:
         return False
 
 
-def ended_labels(now: float | None = None, data: dict | None = None) -> list[str]:
-    """구독이 끝나 순환에서 뺄 라벨. 기록이 둘 이상인데 전부 끝났다고 나오면 아무도 빼지 않는다."""
+def _known() -> list[str]:
+    """등록된 클로드 계정 라벨(accounts.json). 못 읽으면 빈 목록."""
+    try:
+        data = json.loads((FILE.parent / "accounts.json").read_text(encoding="utf-8-sig"))
+        return [str(a["label"]).strip() for a in data if isinstance(a, dict) and str(a.get("label") or "").strip()]
+    except Exception:
+        return []
+
+
+def ended_labels(now: float | None = None, data: dict | None = None, known: list[str] | None = None) -> list[str]:
+    """구독이 끝나 순환에서 뺄 라벨.
+
+    안전장치: 등록된 계정(known, 기본 accounts.json)이 둘 이상인데 전부 끝났다고 나오면 claude.ai 응답 꼴이 바뀐 것으로
+    보고 아무도 빼지 않는다. 범위는 기록이 있는 계정이 아니라 등록된 전체다. 기록 없는 계정이 섞여 있을 때
+    끝난 계정이 후보에 남지 않게 한다(코덱스 검수 2026-12-19). 계정 목록을 못 읽으면 기록이 있는 계정으로 본다.
+    """
     now = time.time() if now is None else now
     labels = (data if data is not None else load()).get("labels") or {}
     out = [k for k, v in labels.items() if _gone(v, now)]
-    if len(labels) >= 2 and len(out) == len(labels):
+    scope = set(known if known is not None else _known()) or set(labels)
+    if len(scope) >= 2 and scope <= set(out):
         return []
     return out
+
+
+def alive(label: str, now: float | None = None) -> bool:
+    """구독이 살아 있다고 확인된 계정인가(기록이 있고 지금 빠질 상태가 아님). 기록이 없으면 False."""
+    rec = (load().get("labels") or {}).get(str(label))
+    now = time.time() if now is None else now
+    return isinstance(rec, dict) and rec.get("state") in ("active", "ending") and not _gone(rec, now)
 
 
 def ended(label: str, now: float | None = None) -> bool:
@@ -184,13 +246,14 @@ def _notify(label: str, before: dict | None, rec: dict) -> None:
 
 def record(label: str, rec: dict, share: bool = True) -> dict:
     """한 계정의 구독 상태를 적는다. unknown 은 지난 기록을 덮지 않는다(못 읽은 것이지 바뀐 것이 아니다)."""
-    data = json.loads(json.dumps(load()))
-    before = (data["labels"].get(label) or None)
-    if rec.get("state") == "unknown" and before:
-        return before
-    rec = dict(rec, host=socket.gethostname()[:40])
-    data["labels"][label] = rec
-    _save(data)
+    with _locked():
+        data = _fresh()
+        before = (data["labels"].get(label) or None)
+        if rec.get("state") == "unknown" and before:
+            return before
+        rec = dict(rec, host=socket.gethostname()[:40])
+        data["labels"][label] = rec
+        _save(data)
     _notify(label, before, rec)
     if share:
         try:
@@ -199,8 +262,8 @@ def record(label: str, rec: dict, share: bool = True) -> dict:
                 "key": SHARED_PREFIX + label, "value": json.dumps(rec, ensure_ascii=False),
                 "updated_at": shared_state._to_iso(time.time())}],
                 headers={"Prefer": "resolution=merge-duplicates"})
-        except Exception:
-            pass
+        except Exception as exc:
+            _log(f"{label} 기록을 공유 칠판에 못 올림({type(exc).__name__})")
     return rec
 
 
@@ -208,7 +271,12 @@ def merge_shared(rows: list | None) -> list[str]:
     """공유 칠판 줄에서 더 새로 읽은 기록만 받아 적는다. 바뀐 라벨 목록을 돌려준다."""
     if not rows:
         return []
-    data = json.loads(json.dumps(load()))
+    with _locked():
+        return _merge_locked(rows)
+
+
+def _merge_locked(rows: list) -> list[str]:
+    data = _fresh()
     changed = []
     for r in rows:
         key = str((r or {}).get("key") or "")
@@ -259,30 +327,30 @@ def sync(now: float | None = None) -> dict:
     now = time.time() if now is None else now
     out = {"pulled": [], "reread": False, "skipped": False}
     try:
-        data = load()
-        if now - float(data.get("synced_at") or 0) < SYNC_GAP:
+        if now - float(load().get("synced_at") or 0) < SYNC_GAP:
             out["skipped"] = True
             return out
-        data = json.loads(json.dumps(data))
-        data["synced_at"] = round(now)
-        _save(data)
+        with _locked():
+            data = _fresh()
+            if now - float(data.get("synced_at") or 0) < SYNC_GAP:   # 기다리는 사이 다른 프로세스가 했다
+                out["skipped"] = True
+                return out
+            data["synced_at"] = round(now)
+            _save(data)
         try:
             import shared_state
             out["pulled"] = merge_shared(shared_state._request("GET", shared_state.META_TABLE, params="select=key,value"))
-        except Exception:
-            pass
+        except Exception as exc:
+            _log(f"공유 칠판 기록을 못 받음({type(exc).__name__})")
         if _has_chrome():
-            try:
-                known = [str(a["label"]) for a in json.loads((BASE / "accounts.json").read_text(encoding="utf-8-sig")) if a.get("label")]
-            except Exception:
-                known = []
+            known = _known()
             if needs_reread(now, known=known):
                 subprocess.Popen([sys.executable, str(BASE / "reset_credits.py")], cwd=str(BASE),
                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
                 out["reread"] = True
-    except Exception:
-        pass
+    except Exception as exc:
+        _log(f"기록 맞추기 실패({type(exc).__name__})")
     return out
 
 

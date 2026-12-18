@@ -258,10 +258,24 @@ def _sub_ended(account: dict, now: float | None = None) -> bool:
         return False
 
 
+def _sub_alive(account: dict, now: float | None = None) -> bool:
+    """claude.ai 에서 구독이 살아 있다고 읽힌 계정인가. 해지를 되돌렸는데 손으로 적은 날짜(retire_at)가 남은 경우를 막는다."""
+    if NAMESPACE != "claude":
+        return False
+    try:
+        import sub_state
+        if sub_state.FILE.parent != ACCOUNTS_FILE.parent:
+            return False
+        return sub_state.alive(str(account.get("label") or "").strip(), now)
+    except Exception:
+        return False
+
+
 def is_retired(account: dict, now: float | None = None) -> bool:
     """해지해 뺀 계정인지. "retired": true 이거나 "retire_at" 시각이 지났거나, 실제 구독이 끝났으면 뺀다.
 
-    기본은 실제 구독 상태다(_sub_ended). retired·retire_at 은 읽기가 안 될 때 사람이 손으로 빼는 길로만 남긴다.
+    기본은 실제 구독 상태다(_sub_ended). retired 는 사람이 손으로 빼는 길이고 늘 듣는다.
+    retire_at 은 구독 상태 기록이 없을 때만 듣는다(구독이 살아 있다고 읽히면 무시).
 
     retire_at 은 해지를 미리 눌러 둔 계정용이다(결제된 기간 끝까지는 쓰고 그 뒤부터 뺀다).
     값은 그 머신 시각 기준 "2026-12-26" 또는 "2026-12-26T00:00". 못 읽는 값이면 빼지 않는다
@@ -276,6 +290,8 @@ def is_retired(account: dict, now: float | None = None) -> bool:
         return True
     raw = str(account.get("retire_at") or "").strip()
     if not raw:
+        return False
+    if _sub_alive(account, now):   # 옛 날짜가 남아 있어도 구독이 살아 있다고 읽힌 계정은 빼지 않는다(코덱스 검수 2026-12-19)
         return False
     try:
         from datetime import datetime
