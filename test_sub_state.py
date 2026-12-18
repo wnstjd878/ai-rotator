@@ -92,8 +92,6 @@ def main():
           ss.ended_labels(NOW, two, known=["A", "B", "C"]) == ["A", "B"], ss.ended_labels(NOW, two, known=["A", "B", "C"]))
     check("기록이 없으면 아무도 빼지 않는다", ss.ended_labels(NOW, {"labels": {}}, known=["A", "B"]) == [])
 
-    ss._who = real_who
-
     # ---- needs_reread ----
     fresh = {"labels": {"A": {"state": "active", "at": NOW - 60}}}
     check("갓 읽은 기록이면 다시 읽지 않는다", ss.needs_reread(NOW, fresh, known=["A"]) is False)
@@ -103,7 +101,15 @@ def main():
     near = {"labels": {"A": {"state": "ending", "ends_at": NOW + 3600, "at": NOW - 2400}}}
     check("해지 시각이 가까우면 30분 묵은 기록도 다시 읽는다", ss.needs_reread(NOW, near, known=["A"]) is True)
     far = {"labels": {"A": {"state": "ending", "ends_at": NOW + 5 * 86400, "at": NOW - 2400}}}
+    old_only = {"labels": {"A": {"state": "active", "at": NOW - 60}, "Z": {"state": "active", "at": NOW - 9 * 86400}}}
+    check("지운 라벨의 옛 기록 때문에 다시 읽지 않는다", ss.needs_reread(NOW, old_only, known=["A"]) is False)
+    real_who2 = ss._who
+    ss._who = lambda label: "newacct"
+    check("라벨에 다른 계정이 배정됐으면 옛 계정 기록은 없는 것으로 보고 다시 읽는다",
+          ss.needs_reread(NOW, {"labels": {"A": {"state": "active", "at": NOW - 60, "who": "oldacct"}}}, known=["A"]) is True)
+    ss._who = real_who2
     check("해지 시각이 멀면 6시간까지는 기다린다", ss.needs_reread(NOW, far, known=["A"]) is False)
+    ss._who = real_who
 
     # ---- 조직 고르기·초기화권 대기 표시 ----
     import reset_credits as rc0
@@ -317,6 +323,23 @@ def main():
                 with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                     rc_end = claude_pool.ensure_usable(None)
                 check("켜기 직전 확인은 끝난 계정뿐이면 전용 종료 코드(4)를 돌려준다", rc_end == claude_pool.ENSURE_ENDED == 4, rc_end)
+                # 요청 직전: 끝난 계정에서 못 떠났으면 claude 를 부르지 않는다
+                state = st.load_state(); state["current"] = "E"; st.save_state(state)
+                called = []
+                real_popen = claude_pool.subprocess.run
+                claude_pool.subprocess.run = lambda *a, **k: called.append(a) or (_ for _ in ()).throw(RuntimeError("불렀음"))
+                try:
+                    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                        try:
+                            claude_pool.run(["-p", "x"])
+                            raised = "안 멈춤"
+                        except claude_pool.AllAccountsExhausted:
+                            raised = "멈춤"
+                        except Exception as exc:
+                            raised = type(exc).__name__
+                finally:
+                    claude_pool.subprocess.run = real_popen
+                check("요청 직전: 구독이 끝난 계정뿐이면 claude 를 부르지 않고 멈춘다", raised == "멈춤" and called == [], (raised, len(called)))
                 # 새 창(AI 오피스 터미널): 자리 계정의 구독이 끝났으면 조회 없는 빠른 길을 쓰지 않고 자리를 다시 준비한다
                 import slot_pool as sp
                 keep = (sp.seed_store, sp.enabled, sp.stored_labels, sp.slot_current, sp._load, sp.prepare, sp.windows_enabled)
@@ -399,6 +422,9 @@ def main():
             check("다른 머신이 올린 옛 계정 기록도 받지 않는다", ss.merge_shared([oldrow]) == [] and st.retired_labels() == [])
             ss.record("E", ss.classify(MAX, {"status": "active"}), share=False)   # 옛 계정 기록보다 이른 시각이어도 받는다
             check("새 계정으로 읽은 기록이 옛 기록을 대신한다", ss.load()["labels"]["E"]["state"] == "active" and ss.alive("E"))
+            before_e = dict(ss.load()["labels"]["E"])
+            ss.record("E", ss.classify(FREE, None, 403, details_status=404, now=time.time() + 5000), share=False, who="someone-else")
+            check("조회하는 사이 라벨의 계정이 바뀌었으면 그 결과를 적지 않는다", ss.load()["labels"]["E"] == before_e)
             nowho = {"key": "sub:A", "value": json.dumps({"state": "ended", "at": time.time() + 999})}
             check("계정 지문이 없는 공유 기록은 메일이 적힌 계정에 쓰지 않는다", ss.merge_shared([nowho]) == [] and "A" not in st.retired_labels())
             st.ACCOUNTS_FILE.write_text(json.dumps([{"label": x} for x in ("A", "B", "E")]), encoding="utf-8")

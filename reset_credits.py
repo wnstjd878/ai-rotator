@@ -305,11 +305,16 @@ def _read_one(pg, label: str) -> dict:
     if not chat:
         return {"ok": False, "why": "구독 조직을 못 찾았습니다"}
     org = _pick_org(chat)
+    try:   # 조회를 시작할 때 이 라벨에 배정된 계정. 저장할 때 달라져 있으면 적지 않는다
+        import sub_state as _ss
+        who0 = _ss._who(label)
+    except Exception:
+        who0 = None
     sub = _read_sub(pg, org, label)   # 구독이 살아 있는지(순환에서 빼고 넣는 근거, sub_state.py)
     if isinstance(sub, dict):   # 읽자마자 적는다. 뒤의 사용량 조회가 실패하거나 멈춰도 구독 상태는 남는다(코덱스 검수 2026-12-19)
         try:
             import sub_state
-            sub = sub_state.record(label, sub)
+            sub = sub_state.record(label, sub, who=who0)
         except Exception as exc:
             print(f"[reset_credits] {label}: 구독 상태를 못 적음({type(exc).__name__})")
     r = pg.evaluate("async u=>{const c=new AbortController();const t=setTimeout(()=>c.abort(),30000);try{const r=await fetch(u,{signal:c.signal});return [r.status, r.status===200? await r.json(): null]}catch(e){return [0,null]}finally{clearTimeout(t)}}",

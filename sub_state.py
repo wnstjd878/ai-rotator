@@ -321,9 +321,14 @@ def _tell_suspect(label: str) -> None:
         _log(f"{label} 확인 요청 알림을 못 보냄({type(exc).__name__})")
 
 
-def record(label: str, rec: dict, share: bool = True) -> dict:
-    """한 계정의 구독 상태를 적는다. unknown 은 지난 기록을 덮지 않는다(못 읽은 것이지 바뀐 것이 아니다)."""
+def record(label: str, rec: dict, share: bool = True, who: str | None = None) -> dict:
+    """한 계정의 구독 상태를 적는다. unknown 은 지난 기록을 덮지 않는다(못 읽은 것이지 바뀐 것이 아니다).
+
+    who 는 조회를 시작할 때 읽어 둔 그 라벨의 계정 지문이다. 조회하는 사이 라벨에 다른 계정이 배정됐으면 적지 않는다."""
     with _locked():
+        if who is not None and who != _who(label):
+            _log(f"{label} 조회 중에 그 라벨의 계정이 바뀌어 구독 상태를 적지 않음")
+            return rec
         data = _fresh()
         before = (data["labels"].get(label) or None)
         if rec.get("state") == "unknown" and before:
@@ -412,9 +417,11 @@ def needs_reread(now: float | None = None, data: dict | None = None, known: list
     now = time.time() if now is None else now
     labels = (data if data is not None else load()).get("labels") or {}
     for lab in (known or []):
-        if lab not in labels:
-            return True
-    for rec in labels.values():
+        if lab not in labels or not _same_account(lab, labels[lab]):
+            return True   # 기록이 없거나, 그 라벨에 다른 계정이 배정되기 전의 기록이다
+    for lab, rec in labels.items():
+        if known is not None and lab not in known:
+            continue   # 지운 라벨의 옛 기록 때문에 다시 읽지 않는다
         age = now - float(rec.get("at") or 0)
         if age > REREAD_AGE:
             return True
