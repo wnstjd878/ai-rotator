@@ -473,7 +473,7 @@ def clear_scoped_blocked(label: str, provider: str | None = None) -> bool:
 
 # 청소 때 지키는 행(계정 상태 행). 라벨·머신 수만큼으로 유계라 안 지워도 안 큰다.
 KEEP_META_PREFIXES = (USAGE_KEY_PREFIX, CURRENT_KEY_PREFIX, SCOPED_KEY_PREFIX,
-                      "rotator_notified")
+                      "rotator_notified", "sub:")   # sub: = 계정 구독 상태(sub_state.py)
 
 
 def cleanup_meta(days: float = 7.0, dry_run: bool = False):

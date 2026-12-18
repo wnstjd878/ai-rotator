@@ -60,6 +60,14 @@ def _epoch(text) -> float | None:
         return None
 
 
+def is_paid(org) -> bool:
+    """그 조직에 유료 플랜이 붙어 있는가(capabilities 의 claude_max 등, 또는 등급 이름)."""
+    if not isinstance(org, dict):
+        return False
+    caps = [str(c) for c in (org.get("capabilities") or [])]
+    return any(c.startswith("claude_") for c in caps) or bool(re.search(r"max|pro|team|enterprise", str(org.get("rate_limit_tier") or "")))
+
+
 def classify(org: dict | None, details: dict | None, probe_status: int | None = None,
              now: float | None = None, details_status: int | None = 200) -> dict:
     """claude.ai 조직 정보·구독 상세·토큰 호출 결과로 구독 상태 한 건을 만든다.
@@ -71,9 +79,8 @@ def classify(org: dict | None, details: dict | None, probe_status: int | None = 
     """
     org = org if isinstance(org, dict) else {}
     details = details if isinstance(details, dict) else {}
-    caps = [str(c) for c in (org.get("capabilities") or [])]
     tier = str(org.get("rate_limit_tier") or "")
-    paid = any(c.startswith("claude_") for c in caps) or bool(re.search(r"max|pro|team|enterprise", tier))
+    paid = is_paid(org)
     status = str(details.get("status") or "").lower()
     live = status in LIVE_STATUS
     ends_at = _epoch(details.get("plan_ending_at"))
@@ -275,6 +282,8 @@ def record(label: str, rec: dict, share: bool = True) -> dict:
         before = (data["labels"].get(label) or None)
         if rec.get("state") == "unknown" and before:
             return before
+        if before and before.get("state") != "unknown" and float(before.get("at") or 0) > float(rec.get("at") or 0):
+            return before   # 이미 더 새로 읽은 기록이 있다(늦게 끝난 옛 조회가 덮지 않게)
         rec = dict(rec, host=socket.gethostname()[:40])
         data["labels"][label] = rec
         _save(data)
@@ -282,26 +291,24 @@ def record(label: str, rec: dict, share: bool = True) -> dict:
     if share and rec.get("state") in ("active", "ending", "ended"):   # 모름은 이 머신에만 둔다(남의 확정 기록을 덮지 않게)
         try:
             import shared_state
-            if _shared_newer(shared_state, label, rec):
-                return rec
-            shared_state._request("POST", shared_state.META_TABLE, body=[{
-                "key": SHARED_PREFIX + label, "value": json.dumps(rec, ensure_ascii=False),
-                "updated_at": shared_state._to_iso(time.time())}],
-                headers={"Prefer": "resolution=merge-duplicates"})
+            _share(shared_state, label, rec)
         except Exception as exc:
             _log(f"{label} 기록을 공유 칠판에 못 올림({type(exc).__name__})")
     return rec
 
 
-def _shared_newer(shared_state, label: str, rec: dict) -> bool:
-    """공유 칠판에 이미 더 새로 읽은 기록이 있는가. 있으면 올리지 않는다."""
+def _share(shared_state, label: str, rec: dict) -> None:
+    """공유 칠판에 올린다. 읽고 비교한 뒤 쓰지 않고, 비교를 데이터베이스가 하게 두 요청으로 나눈다.
+
+    ① 줄이 없을 때만 넣는다(ignore-duplicates) ② 있던 줄은 updated_at(=읽은 시각)이 더 오래된 경우에만 바꾼다.
+    두 머신이 동시에 올려도 늦게 읽은 기록이 남는다(코덱스 검수 2026-12-19: 읽기와 쓰기 사이에 옛 '끝남'이 새 '구독 중'을 덮을 수 있었다).
+    """
     import urllib.parse
-    q = urllib.parse.quote(SHARED_PREFIX + label, safe="")
-    cur = shared_state._request("GET", shared_state.META_TABLE, params=f"key=eq.{q}&select=value")
-    try:
-        return bool(cur) and float(json.loads(cur[0].get("value") or "{}").get("at") or 0) > float(rec.get("at") or 0)
-    except (ValueError, TypeError, AttributeError):
-        return False
+    key, at = SHARED_PREFIX + label, shared_state._to_iso(float(rec.get("at") or time.time()))
+    row = {"key": key, "value": json.dumps(rec, ensure_ascii=False), "updated_at": at}
+    shared_state._request("POST", shared_state.META_TABLE, body=[row], headers={"Prefer": "resolution=ignore-duplicates"})
+    shared_state._request("PATCH", shared_state.META_TABLE, body={"value": row["value"], "updated_at": at},
+                          params=f"key=eq.{urllib.parse.quote(key, safe='')}&updated_at=lt.{urllib.parse.quote(at, safe='')}")
 
 
 def merge_shared(rows: list | None) -> list[str]:
@@ -327,7 +334,8 @@ def _merge_locked(rows: list) -> list[str]:
         if not label or ":" in label or not isinstance(val, dict) or val.get("state") not in ("active", "ending", "ended"):
             continue
         mine = data["labels"].get(label) or {}
-        if float(val.get("at") or 0) > float(mine.get("at") or 0):
+        # 시각은 확정 기록끼리만 비교한다. 내 기록이 모름(못 읽음)이면 그 시각이 더 새것이어도 확정 기록을 받는다
+        if mine.get("state") not in ("active", "ending", "ended") or float(val.get("at") or 0) > float(mine.get("at") or 0):
             data["labels"][label] = val
             changed.append(label)
     if changed:

@@ -84,6 +84,18 @@ def main():
     far = {"labels": {"A": {"state": "ending", "ends_at": NOW + 5 * 86400, "at": NOW - 2400}}}
     check("해지 시각이 멀면 6시간까지는 기다린다", ss.needs_reread(NOW, far, known=["A"]) is False)
 
+    # ---- 조직 고르기·초기화권 대기 표시 ----
+    import reset_credits as rc0
+    check("유료 조직이 뒤에 있어도 그 조직을 고른다", rc0._pick_org([FREE, MAX]) is MAX and rc0._pick_org([FREE]) is FREE)
+    check("유료 플랜 판정", ss.is_paid(MAX) and not ss.is_paid(FREE) and not ss.is_paid(None))
+    real_wait = rc0.CLAIM_WAIT
+    with tempfile.TemporaryDirectory() as t0:
+        rc0.CLAIM_WAIT = Path(t0) / "w"
+        none = rc0._claim_waiting()
+        rc0.CLAIM_WAIT.write_text("1", encoding="utf-8")
+        check("초기화권을 쓴 실행이 기다리는 표시가 있으면 읽기가 자리를 비킨다", none is False and rc0._claim_waiting() is True)
+    rc0.CLAIM_WAIT = real_wait
+
     # ---- 예약 조회는 떠 있는 크롬 창을 닫지 않는다 ----
     import os
     import reset_credits as rc
@@ -150,26 +162,66 @@ def main():
             check("구독 상세 조회가 실패하면 읽어 둔 해지 예약 시각이 그대로 남는다",
                   kept.get("state") == "ending" and kept.get("ends_at") == soon, kept)
 
-            # 공유 칠판: 모름은 올리지 않고, 더 새 기록이 있으면 덮지 않는다
+            # 공유 칠판: 모름은 올리지 않고, 더 새 기록은 데이터베이스 조건으로 지킨다
             import shared_state
-            posted, real_req = [], shared_state._request
-            board = {"value": json.dumps({"state": "ended", "at": time.time() + 500})}
+            real_req = shared_state._request
+            board = {"sub:B": {"value": json.dumps({"state": "ended"}), "updated_at": shared_state._to_iso(time.time() + 500)}}
+            calls = []
             def fake(method, path, *, params="", body=None, headers=None):
-                if method == "GET":
-                    return [board] if "sub%3AB" in params else []
-                posted.append(body[0]["key"]); return []
+                calls.append(method)
+                if method == "POST":   # 줄이 없을 때만 넣는다
+                    assert (headers or {}).get("Prefer") == "resolution=ignore-duplicates", headers
+                    board.setdefault(body[0]["key"], {"value": body[0]["value"], "updated_at": body[0]["updated_at"]})
+                elif method == "PATCH":   # 더 오래된 줄만 바꾼다
+                    import urllib.parse as up
+                    q = dict(x.split("=", 1) for x in params.split("&"))
+                    key, cut = up.unquote(q["key"])[3:], up.unquote(q["updated_at"])[3:]
+                    if key in board and board[key]["updated_at"] < cut:
+                        board[key] = {"value": body["value"], "updated_at": body["updated_at"]}
+                return []
             shared_state._request = fake
             try:
                 ss.record("Z", ss.classify(FREE, None, None), share=True)
-                check("모름은 공유 칠판에 올리지 않는다", posted == [], posted)
+                check("모름은 공유 칠판에 올리지 않는다", calls == [] and "sub:Z" not in board, calls)
                 ss.record("B", ss.classify(MAX, {"status": "active"}), share=True)
-                check("공유 칠판에 더 새 기록이 있으면 덮지 않는다", posted == [], posted)
+                check("공유 칠판에 더 새 기록이 있으면 덮지 않는다", json.loads(board["sub:B"]["value"])["state"] == "ended", board["sub:B"])
                 ss.record("A", ss.classify(MAX, {"status": "active"}), share=True)
-                check("확정된 기록은 공유 칠판에 올린다", posted == ["sub:A"], posted)
+                check("없던 기록은 공유 칠판에 올린다", json.loads(board["sub:A"]["value"])["state"] == "active")
+                ss.record("A", dict(ss.classify(MAX, {"status": "active"}), state="ending", ends_at=soon, at=time.time() + 5), share=True)
+                check("더 새로 읽은 기록은 공유 칠판의 옛 기록을 바꾼다", json.loads(board["sub:A"]["value"])["state"] == "ending")
+                check("읽고 비교하는 요청 없이 넣기·조건부 바꾸기만 쓴다", set(calls) == {"POST", "PATCH"}, calls)
             finally:
                 shared_state._request = real_req
+            old = ss.record("A", dict(ss.classify(MAX, {"status": "active"}), at=5), share=False)
+            check("더 오래된 관측은 이 머신 기록도 덮지 않는다", old.get("state") == "ending", old)
+            got = ss.merge_shared([{"key": "sub:Z", "value": json.dumps({"state": "ended", "at": 100})}])
+            check("내 기록이 모름이면 더 오래된 확정 기록도 받는다", got == ["Z"] and ss.load()["labels"]["Z"]["state"] == "ended", got)
             with ss._locked():
-                data = ss._fresh(); data["labels"].pop("Z", None); data["labels"].pop("B", None); ss._save(data)
+                data = ss._fresh(); data["labels"].pop("Z", None); data["labels"].pop("B", None)
+                data["labels"]["A"] = ss.classify(MAX, {"status": "active"}); ss._save(data)
+
+            # 지금 쓰는 계정의 구독이 끝났으면 부르기 전에 갈아탄다
+            import claude_pool
+            real_cp = (claude_pool._pick_account, claude_pool._switch, st.STATE_FILE, st.LOCK_FILE)
+            try:
+                st.STATE_FILE, st.LOCK_FILE = tmp / "state.json", tmp / "state.lock"
+                claude_pool._pick_account = lambda s_, exclude=None, bucket=None, strict=False: "A"
+                claude_pool._switch = lambda nxt, leaving=None: True
+                ss.record("E", ss.classify(FREE, None, 403, details_status=404), share=False)
+                state = st.load_state(); state["current"] = "E"; st.save_state(state)
+                import contextlib, io
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    moved = claude_pool._switch_if_blocked(st.load_state())
+                check("구독이 끝난 계정에 앉아 있으면 부르기 전에 다른 계정으로 옮긴다",
+                      moved == "A" and st.load_state().get("current") == "A", (moved, st.load_state().get("current")))
+                state = st.load_state(); state["current"] = "B"; st.save_state(state)
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    kept2 = claude_pool._switch_if_blocked(st.load_state())
+                check("구독 중인 계정이면 그대로 둔다", kept2 == "B", kept2)
+                import slot_pool
+                check("구독이 끝난 계정은 창도 붙들지 않는다", slot_pool.window_can_keep(st.load_state(), "E", slot_pool.BUCKETS[0]) is False)
+            finally:
+                claude_pool._pick_account, claude_pool._switch, st.STATE_FILE, st.LOCK_FILE = real_cp
 
             ss.record("E", ss.classify(FREE, None, 403, details_status=404), share=False)
             st.NAMESPACE = "codex"

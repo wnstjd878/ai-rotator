@@ -1634,20 +1634,25 @@ def _switch_if_blocked(state: dict, bucket: str | None = None):
     cur = state.get("current")
     if not cur:
         return cur
-    if not st.is_blocked(state, cur) and not st.is_scoped_blocked(state, cur, bucket):
+    # 구독이 끝났거나 손으로 뺀 계정에 앉아 있으면 막힌 것과 같이 다룬다. 후보에서만 빼면 지금 계정으로는
+    # 요청이 계속 나가 거절만 받는다(코덱스 검수 2026-12-19)
+    gone = cur in st.retired_labels()
+    if not gone and not st.is_blocked(state, cur) and not st.is_scoped_blocked(state, cur, bucket):
         return _reclaim_if_better(state, cur, bucket)
     with st.with_lock():
         s = st.prune_blocked(st.load_state())
         cur = s.get("current")
-        if not cur or (not st.is_blocked(s, cur)
+        gone = bool(cur) and cur in st.retired_labels()
+        if not cur or (not gone and not st.is_blocked(s, cur)
                        and not st.is_scoped_blocked(s, cur, bucket)):
             return cur  # 그 사이 다른 프로세스가 바꿨다
         nxt = _pick_account(s, exclude=cur, bucket=bucket)
         if nxt is None or not _switch(nxt, leaving=cur):
             return cur  # 갈아탈 데가 없으면 기존 흐름(거절 → 소진 알림)이 처리한다
-        st.set_current(s, nxt, f"{cur} → {nxt} (이미 막힌 계정이라 미리 교체)")
+        why = "구독이 끝난 계정이라 미리 교체" if gone else "이미 막힌 계정이라 미리 교체"
+        st.set_current(s, nxt, f"{cur} → {nxt} ({why})")
         st.save_state(s)
-        log(f"'{cur}' 는 이미 막혀 있어 부르기 전에 '{nxt}' 로 교체")
+        log(f"'{cur}' 는 " + ("구독이 끝나" if gone else "이미 막혀 있어") + f" 부르기 전에 '{nxt}' 로 교체")
         return nxt
 
 

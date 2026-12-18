@@ -356,6 +356,8 @@ def window_can_keep(state: dict, label: str | None, bucket: str | None, now: flo
         return False   # 저장본에서 빠진(죽은·은퇴한) 계정
     if st.is_blocked(state, label=label, now=now) or st.is_scoped_blocked(state, label, bucket, now):
         return False
+    if label in st.retired_labels():
+        return False   # 구독이 끝났거나 손으로 뺀 계정은 창도 붙들지 않는다(2026-12-19)
     if seen_full(state, label, bucket, now):
         return False
     ent = (state.get("usage_seen") or {}).get(label) or {}

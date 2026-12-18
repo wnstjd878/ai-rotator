@@ -252,6 +252,19 @@ def _limits(u: dict) -> dict:
     return out
 
 
+def _pick_org(chat: list) -> dict:
+    """구독 조직 고르기. 유료 플랜이 붙은 조직이 있으면 그것, 없으면 첫 번째.
+    무료 개인 조직이 유료 조직보다 앞에 오는 계정에서 '플랜 없음'으로 잘못 읽지 않게 한다(코덱스 검수 2026-12-19)."""
+    try:
+        import sub_state
+        for o in chat:
+            if sub_state.is_paid(o):
+                return o
+    except Exception:
+        pass
+    return chat[0]
+
+
 def _read_sub(pg, org: dict, label: str) -> dict | None:
     """그 계정의 구독 상세를 읽어 구독 상태 한 건으로 만든다(메일 확인을 통과한 뒤에만 불린다). 못 만들면 None.
 
@@ -291,7 +304,7 @@ def _read_one(pg, label: str) -> dict:
     chat = [o for o in orgs[1] if "chat" in (o.get("capabilities") or [])]
     if not chat:
         return {"ok": False, "why": "구독 조직을 못 찾았습니다"}
-    org = chat[0]
+    org = _pick_org(chat)
     sub = _read_sub(pg, org, label)   # 구독이 살아 있는지(순환에서 빼고 넣는 근거, sub_state.py)
     r = pg.evaluate("async u=>{const r=await fetch(u);return [r.status, r.status===200? await r.json(): null]}",
                     f"/api/organizations/{org['uuid']}/usage?at_wall=1")
@@ -461,6 +474,7 @@ def _iso_epoch(text) -> float | None:
 
 CLAIM_LOCK_WAIT = 120   # 초기화권을 쓴 뒤 다른 읽기 실행이 끝나기를 기다리는 상한(초)
 CLAIM_LOCK_STEP = 3
+CLAIM_WAIT = BASE / "reset_credits.claimwait"   # 초기화권을 쓴 실행이 다른 읽기가 끝나기를 기다리는 동안 두는 표시
 
 
 def unblock_after_claim(label: str, limits: dict | None) -> dict:
@@ -527,6 +541,14 @@ def unblock_after_claim(label: str, limits: dict | None) -> dict:
     return out
 
 
+def _claim_waiting() -> bool:
+    """초기화권을 쓴 실행이 지금 기다리는 중인가(표시가 5분 안에 찍힌 것만 믿는다)."""
+    try:
+        return time.time() - CLAIM_WAIT.stat().st_mtime < 300
+    except OSError:
+        return False
+
+
 def main(argv: list[str]) -> int:
     claimed = None   # 이번에 초기화권을 실제로 쓴 계정. 다시 읽은 사용량으로 순환기 막힘을 푼다
     if argv[:1] == ["--claim"]:
@@ -542,7 +564,17 @@ def main(argv: list[str]) -> int:
         # 지우기 때문이다(코덱스 검수 2026-12-17). 그때 남은 막힘은 창 지키기의 30분 다시 읽기(_tend_sweep)가 푼다
         waited = 0
         while claimed and waited < CLAIM_LOCK_WAIT and LOCK.exists() and time.time() - LOCK.stat().st_mtime < 900:
+            if not waited:   # 도는 중인 읽기가 이 표시를 보고 남은 계정을 미룬다(계정 다섯을 다 읽으면 기다림 상한을 넘길 수 있다)
+                try:
+                    CLAIM_WAIT.write_text(str(os.getpid()), encoding="utf-8")
+                except OSError:
+                    pass
             time.sleep(CLAIM_LOCK_STEP); waited += CLAIM_LOCK_STEP
+        if claimed:
+            try:
+                CLAIM_WAIT.unlink()
+            except OSError:
+                pass
         if LOCK.exists() and time.time() - LOCK.stat().st_mtime < 900:
             print("[reset_credits] 이미 도는 중" + (" (초기화권은 썼고, 순환기 막힘은 30분 안에 주기 작업이 풉니다)" if claimed else "")); return 0
         LOCK.write_text(str(os.getpid()), encoding="utf-8")
@@ -557,6 +589,8 @@ def main(argv: list[str]) -> int:
         for lab in targets:
             if lab not in labels():
                 continue
+            if not claimed and _claim_waiting():
+                print("[reset_credits] 초기화권을 쓴 실행이 기다리고 있어 남은 계정은 다음에 읽습니다"); break
             r = read_label(lab)
             r["at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
             if isinstance(r.get("sub"), dict):   # 구독 상태를 따로 적는다. 순환기·AI 오피스가 이 기록으로 끝난 계정을 뺀다
