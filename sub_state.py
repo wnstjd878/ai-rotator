@@ -117,7 +117,8 @@ def wants_probe(org, details, details_status) -> bool:
         return False
     if details_status == 200 and not (isinstance(details, dict) and details):
         return False
-    return classify(org, details, None, details_status=details_status)["state"] == "unknown"
+    # 끝남 후보(플랜 없음 + 살아 있는 구독 없음)일 때 불러 본다. 호출이 되면(200) 끝남 판정을 물린다
+    return not is_paid(org) and str((details or {}).get("status") or "").lower() not in LIVE_STATUS
 
 
 def probe(label: str) -> int | None:
