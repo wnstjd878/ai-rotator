@@ -130,7 +130,19 @@ def load() -> dict:
 def _save(data: dict) -> None:
     tmp = FILE.with_suffix(f".{os.getpid()}.tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
-    os.replace(tmp, FILE)
+    # 윈도우는 다른 프로세스가 이 파일을 읽는 순간(계정 고르는 쪽은 잠금 없이 읽는다)이나 백신이 훑는 순간 바꿔치기를 거절한다. 잠깐 기다렸다 다시 한다
+    for i in range(40):
+        try:
+            os.replace(tmp, FILE)
+            break
+        except PermissionError:
+            if i == 39:
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+                raise
+            time.sleep(0.05)
     _cache.update(mtime=None, data=None)
 
 
