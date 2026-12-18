@@ -37,8 +37,13 @@ def main():
           r["state"] == "active" and r["down_to"] == "max_5x_monthly" and r["down_at"] and r["ends_at"] is None, r)
     r = ss.classify(MAX, {"status": "active", "plan_ending_at": "2026-12-25T14:09:35Z"}, now=NOW)
     check("해지를 눌러 둔 계정은 해지 예약이고 끝나는 시각을 적는다", r["state"] == "ending" and r["ends_at"], r)
-    check("유료 플랜 없음 + 구독 상태 없음 + 토큰 거절이면 끝남",
-          ss.classify(FREE, {"status": "canceled"}, 403, now=NOW)["state"] == "ended")
+    check("유료 플랜 없음 + 구독 상세가 끝난 상태 이름을 주면 끝남(토큰 거절 여부와 무관)",
+          ss.classify(FREE, {"status": "canceled"}, 403, now=NOW)["state"] == "ended"
+          and ss.classify(FREE, {"status": "canceled"}, None, now=NOW)["state"] == "ended")
+    r = ss.classify(FREE, {"status": None, "x": 1}, 403, now=NOW)
+    check("플랜이 안 보이고 토큰이 거절돼도 계정 화면이 끝났다고 말하지 않으면 모름 + 확인 요청 표시",
+          r["state"] == "unknown" and r["suspect"] is True, r)
+    check("구독 중인 계정에는 확인 요청 표시가 없다", ss.classify(MAX, {"status": "active"}, 403, now=NOW)["suspect"] is False)
     check("구독 상세가 200 인데 본문이 비었으면 토큰이 거절돼도 끝남으로 보지 않는다", ss.classify(FREE, None, 401, now=NOW)["state"] == "unknown")
     check("구독 상세를 못 읽었으면 유료 플랜이 보여도 모름(해지 예약 시각을 덮지 않게)",
           ss.classify(MAX, None, None, now=NOW, details_status=500)["state"] == "unknown"
@@ -60,6 +65,8 @@ def main():
           ss.classify(FREE, None, 401, now=NOW, details_status=404)["state"] == "ended")
 
     # ---- ended_labels ----
+    real_who = ss._who
+    ss._who = lambda label: ""   # 이 구간은 판정 함수만 본다(실제 계정 목록의 메일과 대조하지 않게). 계정 지문은 아래에서 따로 본다
     data = {"labels": {"A": {"state": "active", "at": NOW}, "E": {"state": "ended", "at": NOW}}}
     check("끝난 계정만 뺀다", ss.ended_labels(NOW, data, known=["A", "E"]) == ["E"])
     data = {"labels": {"A": {"state": "active", "at": NOW}, "E": {"state": "ending", "ends_at": NOW + 100, "at": NOW}}}
@@ -72,6 +79,8 @@ def main():
     check("기록 없는 계정이 섞여 있으면 끝난 계정은 그대로 뺀다",
           ss.ended_labels(NOW, two, known=["A", "B", "C"]) == ["A", "B"], ss.ended_labels(NOW, two, known=["A", "B", "C"]))
     check("기록이 없으면 아무도 빼지 않는다", ss.ended_labels(NOW, {"labels": {}}, known=["A", "B"]) == [])
+
+    ss._who = real_who
 
     # ---- needs_reread ----
     fresh = {"labels": {"A": {"state": "active", "at": NOW - 60}}}
@@ -88,6 +97,13 @@ def main():
     import reset_credits as rc0
     check("유료 조직이 뒤에 있어도 그 조직을 고른다", rc0._pick_org([FREE, MAX]) is MAX and rc0._pick_org([FREE]) is FREE)
     check("유료 플랜 판정", ss.is_paid(MAX) and not ss.is_paid(FREE) and not ss.is_paid(None))
+
+    class _Pg2:   # 읽은 결과에는 조직 번호를 싣되 파일로 가는 값에서는 뺀다
+        pass
+    real_wp = rc0.with_page
+    rc0.with_page = lambda label, fn: {"ok": True, "_org": "paid-org", "left": 1}
+    check("조직 번호는 파일에 적는 값에서 뺀다", "_org" not in rc0.read_label("A"))
+    rc0.with_page = real_wp
 
     class _Pg:   # 초기화권을 쓸 때도 읽을 때와 같은(유료) 조직을 고른다
         def evaluate(self, *a):
@@ -185,6 +201,11 @@ def main():
 
             ss.record("E", ss.classify(FREE, None, None), share=False)
             check("못 읽은 결과는 지난 기록을 덮지 않는다", st.retired_labels() == ["E"] and len(sent) == 1)
+            ss.record("A", ss.classify(FREE, {"status": None, "x": 1}, 403), share=False)
+            ss.record("A", ss.classify(FREE, {"status": None, "x": 1}, 403), share=False)
+            check("끝난 것처럼 보이는데 확정 못 하면 빼지 않고 하루 한 번만 확인을 부탁한다",
+                  "A" in st.usable_labels() and len(sent) == 2 and "확인" in sent[1], sent)
+            sent.pop()
 
             ss.record("E", ss.classify(MAX, {"status": "active"}), share=False)
             check("다시 구독하면 손대지 않아도 후보로 돌아온다",
@@ -275,6 +296,18 @@ def main():
                       left == "A" and st.load_state().get("current") == "A", (left, st.load_state().get("current")))
                 state = st.load_state(); state["current"] = "B"
                 check("구독 중인 계정에서는 아무것도 안 한다", claude_pool._leave_retired(state, None) is None)
+                state = st.load_state(); state["current"] = "E"
+                claude_pool._pick_account = lambda s_, exclude=None, bucket=None, strict=False: None
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    check("갈아탈 계정이 없으면 없다고 돌려준다(그 계정으로 그대로 켜지 않게)",
+                          claude_pool._leave_retired(state, None) is claude_pool.RETIRED_NO_NEXT)
+                seen = {}
+                claude_pool._pick_account = lambda s_, exclude=None, bucket=None, strict=False: seen.update(strict=strict) or "A"
+                claude_pool._switch = lambda nxt, leaving=None: False
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    check("자격 전환이 실패하면 실패로 돌려준다",
+                          claude_pool._leave_retired(state, None, strict=True) is claude_pool.RETIRED_SWITCH_FAIL)
+                check("창 지키기에서는 창의 칸을 다 만족하는 계정만 고르게 넘긴다", seen.get("strict") is True, seen)
                 import slot_pool
                 check("구독이 끝난 계정은 창도 붙들지 않는다", slot_pool.window_can_keep(st.load_state(), "E", slot_pool.BUCKETS[0]) is False)
             finally:
@@ -332,6 +365,8 @@ def main():
             check("다른 머신이 올린 옛 계정 기록도 받지 않는다", ss.merge_shared([oldrow]) == [] and st.retired_labels() == [])
             ss.record("E", ss.classify(MAX, {"status": "active"}), share=False)   # 옛 계정 기록보다 이른 시각이어도 받는다
             check("새 계정으로 읽은 기록이 옛 기록을 대신한다", ss.load()["labels"]["E"]["state"] == "active" and ss.alive("E"))
+            nowho = {"key": "sub:A", "value": json.dumps({"state": "ended", "at": time.time() + 999})}
+            check("계정 지문이 없는 공유 기록은 메일이 적힌 계정에 쓰지 않는다", ss.merge_shared([nowho]) == [] and "A" not in st.retired_labels())
             st.ACCOUNTS_FILE.write_text(json.dumps([{"label": x} for x in ("A", "B", "E")]), encoding="utf-8")
 
             ss.FILE.write_text("{깨진 파일", encoding="utf-8")

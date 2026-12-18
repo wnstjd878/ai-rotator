@@ -8,8 +8,9 @@
 판정(classify):
       active  유료 플랜이 붙어 있거나 구독 상태가 살아 있음
       ending  해지를 눌러 둠(plan_ending_at 있음). 그 시각까지는 쓰고, 지나면 뺀다
-      ended   claude.ai 에 유료 플랜이 없고 + 구독 상세가 읽혔는데(200, 객체) 살아 있지 않거나 구독이 없고(404) + 그 계정 토큰 호출이 거절(401·403)됨.
-              셋이 다 맞을 때만 끝난 것으로 본다(멀쩡한 계정을 잘못 빼면 그 계정이 논다)
+      ended   claude.ai 에 유료 플랜이 없고 + 구독 상세가 살아 있지 않은 상태 이름을 주거나 구독이 없다고(404) 답함.
+              그 계정 토큰 호출이 되면(200) 끝남으로 보지 않는다. 토큰 거절은 근거로 쓰지 않는다(만료·권한 부족도 같은 응답)
+              플랜도 안 보이고 토큰도 거절되는데 계정 화면이 끝났다고 말해 주지 않으면 빼지 않고 하루 한 번 AI 오피스로 알린다
       unknown 그 밖(구독 상세를 못 읽음, 신호가 엇갈림). 빼지 않고, 지난 기록도 덮지 않고, 공유 칠판에도 올리지 않는다
       플랜 내리기(scheduled_downgrade)는 구독이 이어지는 것이라 빼지 않고 등급·날짜만 적는다.
 실행 시점: reset_credits.py 가 계정 전용 크롬으로 claude.ai 를 읽을 때마다 같이 적는다(AI 오피스가 한도 탭을 볼 때 1시간에 한 번).
@@ -87,16 +88,23 @@ def classify(org: dict | None, details: dict | None, probe_status: int | None = 
     ends_at = _epoch(details.get("plan_ending_at"))
     down = details.get("scheduled_downgrade") if isinstance(details.get("scheduled_downgrade"), dict) else {}
     read = details_status == 200 and bool(details)   # 구독 상세가 실제로 읽혔다
+    # 끝났다는 근거는 계정 화면이 주는 것만 쓴다: 구독 상세가 살아 있지 않은 상태 이름을 주거나(예: canceled), 구독이 없다고(404) 답함.
+    # 토큰 호출 거절(401·403)은 근거로 쓰지 않는다. 토큰이 만료됐거나 그 모델 권한이 없어도 같은 응답이 온다(코덱스 검수 2026-12-19).
+    # 반대로 토큰 호출이 되면(200) 계정이 살아 있는 것이므로 끝남으로 보지 않는다.
+    said_ended = (read and bool(status) and not live) or details_status == 404
+    suspect = False
     if read and (paid or live):
         state = "ending" if ends_at else "active"
-    elif org and not paid and not live and (read or details_status == 404) and probe_status in (401, 403):
+    elif org and not paid and not live and said_ended and probe_status != 200:
         state = "ended"
     else:
+        # 플랜도 안 보이고 토큰도 거절되는데 계정 화면이 끝났다고 말해 주지 않은 경우. 빼지는 않고 사람에게 알린다
+        suspect = bool(org) and not paid and not live and probe_status in (401, 403)
         # 구독 상세를 못 읽었으면 유료 플랜이 보여도 모름으로 둔다. 구독 중으로 적으면 이미 읽어 둔
         # 해지 예약 시각이 지워지고 그 시각 앞뒤의 다시 읽기도 건너뛴다(코덱스 검수 2026-12-19)
         state = "unknown"
     return {
-        "state": state, "ends_at": ends_at, "tier": tier,
+        "state": state, "suspect": suspect, "ends_at": ends_at, "tier": tier,
         "down_to": str(down.get("plan_type") or ""), "down_at": _epoch(down.get("date")),
         "next_charge_at": _epoch(details.get("next_charge_at")),
         "at": round(time.time() if now is None else now),
@@ -227,9 +235,9 @@ def _who(label: str) -> str:
 
 def _same_account(label: str, rec: dict) -> bool:
     """이 기록이 지금 그 라벨에 배정된 계정의 것인가. 라벨을 다른 계정에 다시 배정했을 때 옛 계정의 '끝남'으로
-    새 계정을 빼지 않는다(코덱스 검수 2026-12-19). 어느 쪽이든 지문이 없으면 같은 것으로 본다."""
-    mine, theirs = _who(label), str((rec or {}).get("who") or "")
-    return not mine or not theirs or mine == theirs
+    새 계정을 빼지 않는다(코덱스 검수 2026-12-19). 양쪽 지문이 같을 때만 같은 계정이다. 한쪽에만 있으면 다른 계정으로 본다
+    (메일을 안 적은 머신이 같은 라벨의 다른 계정 기록을 받아 쓰지 않게). 둘 다 없으면(메일 없이 쓰는 설치) 라벨로 본다."""
+    return _who(label) == str((rec or {}).get("who") or "")
 
 
 def _known() -> list[str]:
@@ -301,12 +309,26 @@ def _notify(label: str, before: dict | None, rec: dict) -> None:
         pass
 
 
+def _tell_suspect(label: str) -> None:
+    try:
+        import notify
+        notify.send(f"클로드 계정 {label} 이 구독이 끝난 것처럼 보이는데 확정하지 못해 계정 순환에 그대로 두었습니다. "
+                    f"claude.ai 에서 그 계정의 구독을 확인해 주세요. 끝난 것이 맞으면 AI 오피스에서 \"{label} 계정 순환에서 빼줘\"라고 지시하면 됩니다.")
+    except Exception as exc:
+        _log(f"{label} 확인 요청 알림을 못 보냄({type(exc).__name__})")
+
+
 def record(label: str, rec: dict, share: bool = True) -> dict:
     """한 계정의 구독 상태를 적는다. unknown 은 지난 기록을 덮지 않는다(못 읽은 것이지 바뀐 것이 아니다)."""
     with _locked():
         data = _fresh()
         before = (data["labels"].get(label) or None)
         if rec.get("state") == "unknown" and before:
+            if rec.get("suspect") and time.time() - float(before.get("suspect_told") or 0) > 86400:
+                before = dict(before, suspect_told=round(time.time()))
+                data["labels"][label] = before
+                _save(data)
+                _tell_suspect(label)
             return before
         if before and not _same_account(label, before):
             before = None   # 그 라벨에 다른 계정이 배정됐다. 옛 계정 기록은 버리고 새로 적는다

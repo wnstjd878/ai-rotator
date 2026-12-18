@@ -322,6 +322,7 @@ def _read_one(pg, label: str) -> dict:
     sd = u.get("seven_day") or {}
     grants = [_grant(g) for g in (ce.get("grants") or []) if isinstance(g, dict)]
     out = {
+        "_org": str(org.get("uuid") or ""),   # 쓰기(_claim_one)에만 넘긴다. 파일에는 적지 않는다(read_label 이 뺀다)
         "ok": True, "tier": str(org.get("rate_limit_tier") or ""), "sub": sub,
         "weekly": sd.get("utilization"), "weeklyReset": sd.get("resets_at") or "",
         "grants": grants, "limits": _limits(u), "left": sum(g["left"] for g in grants), "nextGrantId": ce.get("next_grant_id") or "",
@@ -364,7 +365,7 @@ def _claim_one(pg, label: str, grant_id: str) -> dict:
     stop = claim_blocker(pre, grant_id)
     if stop:
         return {"ok": False, "why": "쓰지 않았습니다. " + stop, "blocked": True}
-    org = _org(pg)
+    org = pre.get("_org") or _org(pg)   # 방금 초기화권을 확인한 그 조직에 쓴다(목록을 다시 받아 고르면 순서가 바뀔 수 있다)
     if not org:
         return {"ok": False, "why": "claude.ai 조직을 못 찾았습니다"}
     st, j = pg.evaluate(CLAIM_JS, [org, {"program": "cedar_ember", "grant_id": grant_id, "request_id": uuid.uuid4().hex}])
@@ -467,7 +468,10 @@ def with_page(label: str, fn):
 
 
 def read_label(label: str) -> dict:
-    return with_page(label, lambda pg: _read_one(pg, label))
+    r = with_page(label, lambda pg: _read_one(pg, label))
+    if isinstance(r, dict):
+        r.pop("_org", None)   # 조직 번호는 파일에 적지 않는다
+    return r
 
 
 def _iso_epoch(text) -> float | None:
