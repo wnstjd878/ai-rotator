@@ -306,7 +306,13 @@ def _read_one(pg, label: str) -> dict:
         return {"ok": False, "why": "구독 조직을 못 찾았습니다"}
     org = _pick_org(chat)
     sub = _read_sub(pg, org, label)   # 구독이 살아 있는지(순환에서 빼고 넣는 근거, sub_state.py)
-    r = pg.evaluate("async u=>{const r=await fetch(u);return [r.status, r.status===200? await r.json(): null]}",
+    if isinstance(sub, dict):   # 읽자마자 적는다. 뒤의 사용량 조회가 실패하거나 멈춰도 구독 상태는 남는다(코덱스 검수 2026-12-19)
+        try:
+            import sub_state
+            sub = sub_state.record(label, sub)
+        except Exception as exc:
+            print(f"[reset_credits] {label}: 구독 상태를 못 적음({type(exc).__name__})")
+    r = pg.evaluate("async u=>{const c=new AbortController();const t=setTimeout(()=>c.abort(),30000);try{const r=await fetch(u,{signal:c.signal});return [r.status, r.status===200? await r.json(): null]}catch(e){return [0,null]}finally{clearTimeout(t)}}",
                     f"/api/organizations/{org['uuid']}/usage?at_wall=1")
     if r[0] != 200 or not isinstance(r[1], dict):
         return {"ok": False, "why": f"사용량 조회 실패(응답 {r[0]})", "sub": sub}
@@ -541,32 +547,60 @@ def unblock_after_claim(label: str, limits: dict | None) -> dict:
     return out
 
 
-def _take_lock() -> bool:
-    """대기 파일을 '없을 때만 만들기' 한 동작으로 잡는다. 잡았으면 True.
+_OS_LOCK = {"fh": None}
 
-    예전에는 있는지 보고 나서 따로 썼다. 예약 조회(sub_state.sync)가 생기면서 사람이 시킨 조회·초기화권 뒤 다시 읽기와
-    같은 순간에 시작할 수 있게 됐고, 둘 다 통과하면 같은 임시 파일에 쓴다(코덱스 검수 2026-12-19).
-    15분 넘게 묵은 파일은 죽은 실행이 남긴 것으로 보고 치운 뒤 한 번 더 잡아 본다.
+
+def _take_lock() -> bool:
+    """조회를 한 실행만 하게 잡는다. 잡았으면 True.
+
+    운영체제 잠금(대기 파일 옆 .oslock)을 조회가 끝날 때까지 쥔다. 프로세스가 죽으면 저절로 풀리므로
+    '오래된 대기 파일 치우기'를 두 실행이 동시에 하다 서로의 것을 지우는 일이 없다(코덱스 검수 2026-12-19).
+    대기 파일(LOCK)은 초기화권을 쓴 실행이 '누가 읽는 중인지' 보는 표시로 계속 쓴다. 운영체제 잠금을 쥔 뒤에만 쓰고 지운다.
+    15분 안에 찍힌 대기 파일이 남아 있으면(옛 판 실행 등) 이번에는 읽지 않는다.
     """
-    for _ in range(2):
-        try:
-            fd = os.open(str(LOCK), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        except FileExistsError:
-            try:
-                if time.time() - LOCK.stat().st_mtime < 900:
-                    return False
-                LOCK.unlink()
-            except OSError:
-                pass   # 그 사이 사라졌으면 다시 잡아 본다
-            continue
-        except OSError:
+    import pool_state
+    try:
+        fh = open(LOCK.with_suffix(".oslock"), "a+b")
+    except OSError:
+        return False
+    try:
+        fh.seek(0)
+        if os.name == "nt":
+            fh.write(b"0"); fh.flush(); fh.seek(0)
+            pool_state._lock_windows(fh, 0)
+        else:
+            pool_state._lock_posix(fh, 0)
+    except Exception:   # 다른 실행이 쥐고 있다
+        fh.close()
+        return False
+    _OS_LOCK["fh"] = fh
+    try:
+        if LOCK.exists() and time.time() - LOCK.stat().st_mtime < 900:
+            _release_lock(keep_marker=True)
             return False
+        LOCK.write_text(str(os.getpid()), encoding="utf-8")
+    except OSError:
+        _release_lock(keep_marker=True)
+        return False
+    return True
+
+
+def _release_lock(keep_marker: bool = False) -> None:
+    """잡은 실행만 부른다. 대기 파일을 지우고 운영체제 잠금을 푼다."""
+    import pool_state
+    fh, _OS_LOCK["fh"] = _OS_LOCK["fh"], None
+    if fh is None:
+        return
+    if not keep_marker:
         try:
-            os.write(fd, str(os.getpid()).encode())
-        finally:
-            os.close(fd)
-        return True
-    return False
+            LOCK.unlink()
+        except OSError:
+            pass
+    try:
+        if os.name == "nt":
+            pool_state._unlock_windows(fh)
+    finally:
+        fh.close()
 
 
 def _claim_waiting() -> bool:
@@ -620,12 +654,6 @@ def main(argv: list[str]) -> int:
                 print("[reset_credits] 초기화권을 쓴 실행이 기다리고 있어 남은 계정은 다음에 읽습니다"); break
             r = read_label(lab)
             r["at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
-            if isinstance(r.get("sub"), dict):   # 구독 상태를 따로 적는다. 순환기·AI 오피스가 이 기록으로 끝난 계정을 뺀다
-                try:
-                    import sub_state
-                    r["sub"] = sub_state.record(lab, r["sub"])
-                except Exception as exc:
-                    print(f"[reset_credits] {lab}: 구독 상태를 못 적음({type(exc).__name__})")
             if lab == claimed:
                 ub = unblock_after_claim(lab, r.get("limits") if r.get("ok") else None)
                 print("UNBLOCK " + json.dumps(ub, ensure_ascii=False), flush=True)
@@ -641,10 +669,7 @@ def main(argv: list[str]) -> int:
         os.replace(tmp, OUT)
         return 0
     finally:
-        try:
-            LOCK.unlink()
-        except Exception:
-            pass
+        _release_lock()
 
 
 if __name__ == "__main__":

@@ -95,12 +95,37 @@ def main():
     check("초기화권 쓰기도 유료 조직으로 보낸다", rc0._org(_Pg()) == "paid-org", rc0._org(_Pg()))
     real_lock = rc0.LOCK
     with tempfile.TemporaryDirectory() as t1:
-        rc0.LOCK = Path(t1) / "l"
+        rc0.LOCK = Path(t1) / "reset_credits.lock"
+        import subprocess as _sp
+        # 여덟 프로세스가 동시에 잡으려 해도 한 번에 하나만 들어간다(들어가 있는 동안 표시 파일을 만들고, 이미 있으면 겹친 것)
+        code = ("import sys,time,os\nfrom pathlib import Path\nimport reset_credits as rc\nrc.LOCK=Path(sys.argv[1])\n"
+                "mark=Path(sys.argv[1]+'.in')\nend=time.time()+3\ngot=0\n"
+                "while time.time()<end:\n"
+                "    if rc._take_lock():\n"
+                "        try:\n"
+                "            fd=os.open(str(mark),os.O_CREAT|os.O_EXCL|os.O_WRONLY); os.close(fd)\n"
+                "        except FileExistsError:\n"
+                "            print('OVERLAP'); sys.exit(3)\n"
+                "        time.sleep(0.02); os.unlink(str(mark)); got+=1; rc._release_lock()\n"
+                "    time.sleep(0.005)\n"
+                "print(got)\n")
+        ps = [_sp.Popen([sys.executable, "-c", code, str(rc0.LOCK)], cwd=str(Path(__file__).parent), stdout=_sp.PIPE, text=True) for _ in range(8)]
+        outs = [p_.communicate(timeout=120)[0].strip() for p_ in ps]
+        codes = [p_.returncode for p_ in ps]
+        check("여덟 프로세스가 동시에 잡아도 조회 구간에 둘이 같이 들어가지 않는다",
+              codes == [0] * 8 and "OVERLAP" not in outs and sum(int(o or 0) for o in outs) >= 8, (codes, outs))
         first, second = rc0._take_lock(), rc0._take_lock()
         check("대기 파일은 한 실행만 잡는다", first is True and second is False, (first, second))
+        rc0._release_lock()
+        check("풀면 대기 파일이 지워지고 다시 잡힌다", not rc0.LOCK.exists() and rc0._take_lock() is True)
+        rc0._release_lock()
+        rc0.LOCK.write_text("999999", encoding="utf-8")
+        check("남이 남긴 15분 안쪽 대기 파일이 있으면 읽지 않고 그 파일도 그대로 둔다",
+              rc0._take_lock() is False and rc0.LOCK.read_text(encoding="utf-8") == "999999")
         import os as _os
         _os.utime(rc0.LOCK, (time.time() - 1000, time.time() - 1000))
-        check("15분 넘게 묵은 대기 파일은 치우고 잡는다", rc0._take_lock() is True)
+        check("15분 넘게 묵은 대기 파일은 덮어쓰고 잡는다", rc0._take_lock() is True)
+        rc0._release_lock()
     rc0.LOCK = real_lock
     real_wait = rc0.CLAIM_WAIT
     with tempfile.TemporaryDirectory() as t0:
@@ -295,6 +320,19 @@ def main():
                                    {"key": "sub:B", "value": "깨진 값"}])
             check("공유 기록은 더 새로 읽은 것만 받는다", got == ["E"] and st.retired_labels() == [], (got, st.retired_labels()))
             check("등급 이름을 사람 말로 적는다", any("Max 5배" in l for l in ss.status_lines()), ss.status_lines())
+
+            # 라벨을 다른 계정에 다시 배정하면 옛 계정의 기록은 듣지 않는다
+            st.ACCOUNTS_FILE.write_text(json.dumps([{"label": "A", "email": "a@x.com"}, {"label": "B", "email": "b@x.com"}, {"label": "E", "email": "old@x.com"}]), encoding="utf-8")
+            later = time.time() + 100   # 앞의 공유 기록 시험이 E 에 앞날 시각을 넣어 두었다. 그보다 새 관측으로 적는다
+            ss.record("E", ss.classify(FREE, None, 403, details_status=404, now=later), share=False)
+            check("메일이 적힌 계정도 구독이 끝나면 뺀다", st.retired_labels() == ["E"], st.retired_labels())
+            st.ACCOUNTS_FILE.write_text(json.dumps([{"label": "A", "email": "a@x.com"}, {"label": "B", "email": "b@x.com"}, {"label": "E", "email": "new@x.com"}]), encoding="utf-8")
+            check("라벨을 다른 계정에 배정하면 옛 계정의 끝남 기록으로 빼지 않는다", st.retired_labels() == [], st.retired_labels())
+            oldrow = {"key": "sub:E", "value": json.dumps(dict(ss.load()["labels"]["E"], at=time.time() + 999))}
+            check("다른 머신이 올린 옛 계정 기록도 받지 않는다", ss.merge_shared([oldrow]) == [] and st.retired_labels() == [])
+            ss.record("E", ss.classify(MAX, {"status": "active"}), share=False)   # 옛 계정 기록보다 이른 시각이어도 받는다
+            check("새 계정으로 읽은 기록이 옛 기록을 대신한다", ss.load()["labels"]["E"]["state"] == "active" and ss.alive("E"))
+            st.ACCOUNTS_FILE.write_text(json.dumps([{"label": x} for x in ("A", "B", "E")]), encoding="utf-8")
 
             ss.FILE.write_text("{깨진 파일", encoding="utf-8")
             ss._cache.update(mtime=None, data=None)

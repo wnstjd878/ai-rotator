@@ -212,6 +212,26 @@ def _gone(rec: dict, now: float) -> bool:
         return False
 
 
+def _who(label: str) -> str:
+    """그 라벨에 지금 배정된 계정의 지문(accounts.json 메일의 해시 앞 12자). 메일이 없으면 빈 값."""
+    try:
+        import hashlib
+        for a in json.loads((FILE.parent / "accounts.json").read_text(encoding="utf-8-sig")):
+            if isinstance(a, dict) and str(a.get("label") or "").strip() == str(label):
+                mail = str(a.get("email") or "").strip().lower()
+                return hashlib.sha256(mail.encode()).hexdigest()[:12] if mail else ""
+    except Exception:
+        pass
+    return ""
+
+
+def _same_account(label: str, rec: dict) -> bool:
+    """이 기록이 지금 그 라벨에 배정된 계정의 것인가. 라벨을 다른 계정에 다시 배정했을 때 옛 계정의 '끝남'으로
+    새 계정을 빼지 않는다(코덱스 검수 2026-12-19). 어느 쪽이든 지문이 없으면 같은 것으로 본다."""
+    mine, theirs = _who(label), str((rec or {}).get("who") or "")
+    return not mine or not theirs or mine == theirs
+
+
 def _known() -> list[str]:
     """등록된 클로드 계정 라벨(accounts.json). 못 읽으면 빈 목록."""
     try:
@@ -230,7 +250,7 @@ def ended_labels(now: float | None = None, data: dict | None = None, known: list
     """
     now = time.time() if now is None else now
     labels = (data if data is not None else load()).get("labels") or {}
-    out = [k for k, v in labels.items() if _gone(v, now)]
+    out = [k for k, v in labels.items() if _gone(v, now) and _same_account(k, v)]
     scope = set(known if known is not None else _known()) or set(labels)
     if len(scope) >= 2 and scope <= set(out):
         return []
@@ -241,7 +261,7 @@ def alive(label: str, now: float | None = None) -> bool:
     """구독이 살아 있다고 확인된 계정인가(기록이 있고 지금 빠질 상태가 아님). 기록이 없으면 False."""
     rec = (load().get("labels") or {}).get(str(label))
     now = time.time() if now is None else now
-    if not isinstance(rec, dict) or rec.get("state") not in ("active", "ending") or _gone(rec, now):
+    if not isinstance(rec, dict) or rec.get("state") not in ("active", "ending") or _gone(rec, now) or not _same_account(label, rec):
         return False
     try:   # 오래된 '구독 중' 기록으로 손으로 적은 날짜를 끝없이 누르지 않는다. 다시 읽기가 며칠째 실패하면 날짜가 다시 듣는다
         return now - float(rec.get("at") or 0) < ALIVE_FRESH
@@ -288,9 +308,11 @@ def record(label: str, rec: dict, share: bool = True) -> dict:
         before = (data["labels"].get(label) or None)
         if rec.get("state") == "unknown" and before:
             return before
+        if before and not _same_account(label, before):
+            before = None   # 그 라벨에 다른 계정이 배정됐다. 옛 계정 기록은 버리고 새로 적는다
         if before and before.get("state") != "unknown" and float(before.get("at") or 0) > float(rec.get("at") or 0):
             return before   # 이미 더 새로 읽은 기록이 있다(늦게 끝난 옛 조회가 덮지 않게)
-        rec = dict(rec, host=socket.gethostname()[:40])
+        rec = dict(rec, host=socket.gethostname()[:40], who=_who(label))
         data["labels"][label] = rec
         _save(data)
     _notify(label, before, rec)
@@ -339,7 +361,11 @@ def _merge_locked(rows: list) -> list[str]:
             continue
         if not label or ":" in label or not isinstance(val, dict) or val.get("state") not in ("active", "ending", "ended"):
             continue
+        if not _same_account(label, val):
+            continue   # 다른 계정의 기록(라벨을 다시 배정하기 전 것)
         mine = data["labels"].get(label) or {}
+        if not _same_account(label, mine):
+            mine = {}
         # 시각은 확정 기록끼리만 비교한다. 내 기록이 모름(못 읽음)이면 그 시각이 더 새것이어도 확정 기록을 받는다
         if mine.get("state") not in ("active", "ending", "ended") or float(val.get("at") or 0) > float(mine.get("at") or 0):
             data["labels"][label] = val
@@ -390,7 +416,7 @@ def sync(now: float | None = None) -> dict:
             _save(data)
         try:
             import shared_state
-            out["pulled"] = merge_shared(shared_state._request("GET", shared_state.META_TABLE, params="select=key,value"))
+            out["pulled"] = merge_shared(shared_state._request("GET", shared_state.META_TABLE, params="select=key,value&key=like.sub:*"))
         except Exception as exc:
             _log(f"공유 칠판 기록을 못 받음({type(exc).__name__})")
         if _has_chrome():

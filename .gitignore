@@ -59,4 +59,5 @@ sub_state.json
 sub_state.*.tmp
 sub_state.lock
 reset_credits.claimwait
+reset_credits.oslock
 accounts.json.bak-*
