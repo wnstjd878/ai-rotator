@@ -2712,7 +2712,8 @@ def run(args, *, input=None, timeout=None, env=None, max_attempts=None, **kwargs
     while attempt < max_attempts:
         state = st.prune_blocked(st.load_state())
         used_label = _switch_if_blocked(state, bucket)
-        if used_label and used_label in st.retired_labels():
+        own_login = bool((env if env is not None else os.environ).get("CLAUDE_CONFIG_DIR"))   # 자기 로그인을 가진 작업은 공용 계정과 무관
+        if used_label and not own_login and used_label in st.retired_labels():
             # 구독이 끝난 계정인데 갈아탈 데가 없거나 전환이 실패했다. 그 계정으로 부르지 않는다
             raise AllAccountsExhausted(f"'{used_label}' 는 구독이 끝났고 지금 쓸 수 있는 다른 계정이 없습니다")
 

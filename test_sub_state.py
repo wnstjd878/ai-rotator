@@ -345,7 +345,7 @@ def main():
                 try:
                     with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                         try:
-                            claude_pool.run(["-p", "x"])
+                            claude_pool.run(["-p", "x"], env={k: v for k, v in os.environ.items() if k != "CLAUDE_CONFIG_DIR"})
                             raised = "안 멈춤"
                         except claude_pool.AllAccountsExhausted:
                             raised = "멈춤"
@@ -354,6 +354,18 @@ def main():
                 finally:
                     claude_pool.subprocess.run = real_popen
                 check("요청 직전: 구독이 끝난 계정뿐이면 claude 를 부르지 않고 멈춘다", raised == "멈춤" and called == [], (raised, len(called)))
+                claude_pool.subprocess.run = lambda *a, **k: called.append(a) or (_ for _ in ()).throw(RuntimeError("불렀음"))
+                try:
+                    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                        try:
+                            claude_pool.run(["-p", "x"], env=dict(os.environ, CLAUDE_CONFIG_DIR=str(Path(tmp) / "own")))
+                        except claude_pool.AllAccountsExhausted:
+                            called.append("멈춤")
+                        except Exception:
+                            pass
+                finally:
+                    claude_pool.subprocess.run = real_popen
+                check("자기 로그인(CLAUDE_CONFIG_DIR)으로 도는 작업은 공용 계정이 끝났어도 멈추지 않는다", "멈춤" not in called, called)
                 # 새 창(AI 오피스 터미널): 자리 계정의 구독이 끝났으면 조회 없는 빠른 길을 쓰지 않고 자리를 다시 준비한다
                 import slot_pool as sp
                 keep = (sp.seed_store, sp.enabled, sp.stored_labels, sp.slot_current, sp._load, sp.prepare, sp.windows_enabled)
