@@ -1,0 +1,311 @@
+"""
+== 운영 맥락 ==
+용도: Claude 계정마다 "구독이 살아 있는가"를 claude.ai 에서 실제로 읽은 값으로 기록하고,
+      구독이 끝난 계정을 순환에서 자동으로 뺀다. 다시 구독하면 다음 읽기에서 자동으로 돌아온다.
+왜 있나: 2026-12-14 에 E 해지를 누르고 accounts.json 에 날짜(retire_at)를 손으로 적었는데,
+      2026-12-19 에 해지를 되돌리고 플랜만 내리기로 바꾸자 그 날짜가 남아 멀쩡한 계정이 12/26 에
+      빠질 뻔했다(사장님 "로직은 구독 끊으면 적용되게 바꾸셈"). 날짜를 손으로 적지 않고 실제 상태를 읽는다.
+판정(classify):
+      active  유료 플랜이 붙어 있거나 구독 상태가 살아 있음
+      ending  해지를 눌러 둠(plan_ending_at 있음). 그 시각까지는 쓰고, 지나면 뺀다
+      ended   claude.ai 에 유료 플랜이 없고 + 구독 상태도 살아 있지 않고 + 그 계정 토큰 호출이 거절(401·403)됨.
+              셋이 다 맞을 때만 끝난 것으로 본다(멀쩡한 계정을 잘못 빼면 그 계정이 논다)
+      unknown 그 밖(못 읽음, 신호가 엇갈림). 빼지 않는다
+      플랜 내리기(scheduled_downgrade)는 구독이 이어지는 것이라 빼지 않고 등급·날짜만 적는다.
+실행 시점: reset_credits.py 가 계정 전용 크롬으로 claude.ai 를 읽을 때마다 같이 적는다(AI 오피스가 한도 탭을 볼 때 1시간에 한 번).
+      창 지키기(claude_pool --tend, 3분)와 usage_alert 가 sync() 를 부른다. sync 는 30분에 한 번만 일한다:
+      (1) 공유 칠판(Supabase rotator_meta 의 sub:<라벨>)에서 다른 머신이 읽은 값을 받아 오고
+      (2) 계정 전용 크롬이 있는 머신(본체)이면 기록이 6시간 넘게 묵었거나 해지 시각이 가까울 때 reset_credits.py 를 배경으로 돌린다.
+입력: reset_credits.py 가 넘기는 조직 정보·구독 상세, creds/<라벨>.json(토큰 호출 확인용, 값은 출력하지 않는다)
+출력: sub_state.json {labels:{라벨:{state, ends_at, tier, down_to, down_at, next_charge_at, at, host}}, synced_at}
+      pool_state.is_retired 와 AI 오피스 src/aiquota.js(subEndedOf)가 이 파일을 같은 기준으로 읽는다.
+외부 의존: shared_state(Supabase), cred_refresh.header_usage(출력 1토큰 호출), notify(AI 오피스 알림)
+의도적 미구현: 지피티(codex) 계정 구독 판정. 이 파일은 클로드 계정만 다룬다(pool_state 가 NAMESPACE 로 가른다).
+      손으로 적는 retired·retire_at 은 그대로 남겨 두었다(읽기가 안 되는 상황에서 사람이 빼는 길).
+안전장치: 기록된 계정이 둘 이상인데 전부 끝난 것으로 나오면 claude.ai 응답 꼴이 바뀐 것으로 보고 아무도 빼지 않는다.
+마지막 점검: 2026-12-19
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+
+BASE = Path(__file__).resolve().parent
+FILE = BASE / "sub_state.json"
+
+LIVE_STATUS = ("active", "trialing", "past_due")   # 구독이 살아 있는 상태 이름
+SYNC_GAP = 30 * 60          # sync 가 실제로 일하는 간격
+REREAD_AGE = 6 * 3600       # 기록이 이보다 묵으면 다시 읽는다
+NEAR_END = 6 * 3600         # 해지 시각 앞뒤 이 시간 안에는 30분마다 다시 읽는다
+SHARED_PREFIX = "sub:"
+
+
+def _epoch(text) -> float | None:
+    if not text:
+        return None
+    try:
+        return datetime.fromisoformat(str(text).replace("Z", "+00:00")).timestamp()
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+
+def classify(org: dict | None, details: dict | None, probe_status: int | None = None,
+             now: float | None = None) -> dict:
+    """claude.ai 조직 정보·구독 상세·토큰 호출 결과로 구독 상태 한 건을 만든다.
+
+    org: /api/organizations 의 구독 조직(없으면 None), details: subscription_details(못 읽었으면 None),
+    probe_status: 그 계정 토큰으로 짧게 불러 본 응답 번호(안 불러 봤으면 None).
+    """
+    org = org if isinstance(org, dict) else {}
+    details = details if isinstance(details, dict) else {}
+    caps = [str(c) for c in (org.get("capabilities") or [])]
+    tier = str(org.get("rate_limit_tier") or "")
+    paid = any(c.startswith("claude_") for c in caps) or bool(re.search(r"max|pro|team|enterprise", tier))
+    status = str(details.get("status") or "").lower()
+    live = status in LIVE_STATUS
+    ends_at = _epoch(details.get("plan_ending_at"))
+    down = details.get("scheduled_downgrade") if isinstance(details.get("scheduled_downgrade"), dict) else {}
+    if paid or live:
+        state = "ending" if ends_at else "active"
+    elif org and probe_status in (401, 403):
+        state = "ended"
+    else:
+        state = "unknown"
+    return {
+        "state": state, "ends_at": ends_at, "tier": tier,
+        "down_to": str(down.get("plan_type") or ""), "down_at": _epoch(down.get("date")),
+        "next_charge_at": _epoch(details.get("next_charge_at")),
+        "at": round(time.time() if now is None else now),
+    }
+
+
+def probe(label: str) -> int | None:
+    """그 계정 저장본의 토큰으로 출력 1토큰 호출을 해 응답 번호만 돌려준다. 못 불렀으면 None."""
+    try:
+        d = json.loads((BASE / "creds" / f"{label}.json").read_text(encoding="utf-8"))
+        tok = ((d.get("claudeAiOauth") or {}).get("accessToken")) or ""
+        if not tok:
+            return None
+        import cred_refresh
+        st, _ = cred_refresh.header_usage(tok, timeout=30)
+        return st or None
+    except Exception:
+        return None
+
+
+_cache = {"mtime": None, "data": None}
+
+
+def load() -> dict:
+    """sub_state.json. 고르는 길에서 자주 불리므로 파일이 안 바뀌었으면 읽은 값을 다시 쓴다."""
+    try:
+        mt = FILE.stat().st_mtime
+    except OSError:
+        return {"labels": {}}
+    if _cache["mtime"] == mt and _cache["data"] is not None:
+        return _cache["data"]
+    try:
+        data = json.loads(FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return {"labels": {}}
+    if not isinstance(data, dict) or not isinstance(data.get("labels"), dict):
+        data = {"labels": {}}
+    _cache.update(mtime=mt, data=data)
+    return data
+
+
+def _save(data: dict) -> None:
+    tmp = FILE.with_suffix(f".{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+    os.replace(tmp, FILE)
+    _cache.update(mtime=None, data=None)
+
+
+def _gone(rec: dict, now: float) -> bool:
+    if not isinstance(rec, dict):
+        return False
+    if rec.get("state") == "ended":
+        return True
+    try:
+        return rec.get("state") == "ending" and bool(rec.get("ends_at")) and now >= float(rec["ends_at"])
+    except (TypeError, ValueError):
+        return False
+
+
+def ended_labels(now: float | None = None, data: dict | None = None) -> list[str]:
+    """구독이 끝나 순환에서 뺄 라벨. 기록이 둘 이상인데 전부 끝났다고 나오면 아무도 빼지 않는다."""
+    now = time.time() if now is None else now
+    labels = (data if data is not None else load()).get("labels") or {}
+    out = [k for k, v in labels.items() if _gone(v, now)]
+    if len(labels) >= 2 and len(out) == len(labels):
+        return []
+    return out
+
+
+def ended(label: str, now: float | None = None) -> bool:
+    return str(label) in ended_labels(now)
+
+
+def _plan_name(text: str) -> str:
+    m = re.search(r"max_?(\d+)x", str(text or ""))
+    if m:
+        return f"Max {m.group(1)}배"
+    return "Pro" if "pro" in str(text or "") else ""
+
+
+def _notify(label: str, before: dict | None, rec: dict) -> None:
+    """상태가 바뀌어 순환에서 빠지거나 돌아올 때만 한 번 알린다."""
+    was, now_state = (before or {}).get("state"), rec.get("state")
+    if was == now_state or not was:
+        return
+    if now_state == "ended":
+        msg = f"클로드 계정 {label} 의 구독이 끝나 계정 순환에서 뺐습니다. 다시 구독하면 자동으로 돌아옵니다."
+    elif was == "ended" and now_state in ("active", "ending"):
+        msg = f"클로드 계정 {label} 의 구독이 다시 살아나 계정 순환에 넣었습니다."
+    elif now_state == "ending":
+        when = time.strftime("%m월 %d일 %H:%M", time.localtime(rec.get("ends_at") or 0))
+        msg = f"클로드 계정 {label} 에 해지가 예약돼 있습니다. {when} 까지 쓰고 그 뒤로 계정 순환에서 뺍니다."
+    else:
+        return
+    try:
+        import notify
+        notify.send(msg)
+    except Exception:
+        pass
+
+
+def record(label: str, rec: dict, share: bool = True) -> dict:
+    """한 계정의 구독 상태를 적는다. unknown 은 지난 기록을 덮지 않는다(못 읽은 것이지 바뀐 것이 아니다)."""
+    data = json.loads(json.dumps(load()))
+    before = (data["labels"].get(label) or None)
+    if rec.get("state") == "unknown" and before:
+        return before
+    rec = dict(rec, host=socket.gethostname()[:40])
+    data["labels"][label] = rec
+    _save(data)
+    _notify(label, before, rec)
+    if share:
+        try:
+            import shared_state
+            shared_state._request("POST", shared_state.META_TABLE, body=[{
+                "key": SHARED_PREFIX + label, "value": json.dumps(rec, ensure_ascii=False),
+                "updated_at": shared_state._to_iso(time.time())}],
+                headers={"Prefer": "resolution=merge-duplicates"})
+        except Exception:
+            pass
+    return rec
+
+
+def merge_shared(rows: list | None) -> list[str]:
+    """공유 칠판 줄에서 더 새로 읽은 기록만 받아 적는다. 바뀐 라벨 목록을 돌려준다."""
+    if not rows:
+        return []
+    data = json.loads(json.dumps(load()))
+    changed = []
+    for r in rows:
+        key = str((r or {}).get("key") or "")
+        if not key.startswith(SHARED_PREFIX):
+            continue
+        label = key[len(SHARED_PREFIX):]
+        try:
+            val = json.loads(r.get("value") or "")
+        except (ValueError, TypeError):
+            continue
+        if not label or ":" in label or not isinstance(val, dict) or val.get("state") not in ("active", "ending", "ended"):
+            continue
+        mine = data["labels"].get(label) or {}
+        if float(val.get("at") or 0) > float(mine.get("at") or 0):
+            data["labels"][label] = val
+            changed.append(label)
+    if changed:
+        _save(data)
+    return changed
+
+
+def _has_chrome() -> bool:
+    try:
+        return any((p / "Default").is_dir() for p in (BASE / "chrome").iterdir())
+    except OSError:
+        return False
+
+
+def needs_reread(now: float | None = None, data: dict | None = None, known: list[str] | None = None) -> bool:
+    """계정 전용 크롬으로 다시 읽을 때인가. 기록이 없거나 6시간 묵었거나, 해지 시각 앞뒤 6시간 안이면 30분마다."""
+    now = time.time() if now is None else now
+    labels = (data if data is not None else load()).get("labels") or {}
+    for lab in (known or []):
+        if lab not in labels:
+            return True
+    for rec in labels.values():
+        age = now - float(rec.get("at") or 0)
+        if age > REREAD_AGE:
+            return True
+        ends = rec.get("ends_at")
+        if rec.get("state") == "ending" and ends and abs(float(ends) - now) < NEAR_END and age > SYNC_GAP:
+            return True
+    return False
+
+
+def sync(now: float | None = None) -> dict:
+    """주기 작업이 부른다. 30분에 한 번만 일하고 실패해도 예외를 내지 않는다."""
+    now = time.time() if now is None else now
+    out = {"pulled": [], "reread": False, "skipped": False}
+    try:
+        data = load()
+        if now - float(data.get("synced_at") or 0) < SYNC_GAP:
+            out["skipped"] = True
+            return out
+        data = json.loads(json.dumps(data))
+        data["synced_at"] = round(now)
+        _save(data)
+        try:
+            import shared_state
+            out["pulled"] = merge_shared(shared_state._request("GET", shared_state.META_TABLE, params="select=key,value"))
+        except Exception:
+            pass
+        if _has_chrome():
+            try:
+                known = [str(a["label"]) for a in json.loads((BASE / "accounts.json").read_text(encoding="utf-8-sig")) if a.get("label")]
+            except Exception:
+                known = []
+            if needs_reread(now, known=known):
+                subprocess.Popen([sys.executable, str(BASE / "reset_credits.py")], cwd=str(BASE),
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
+                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                out["reread"] = True
+    except Exception:
+        pass
+    return out
+
+
+def status_lines(now: float | None = None) -> list[str]:
+    now = time.time() if now is None else now
+    gone = set(ended_labels(now))
+    lines = []
+    for lab, rec in sorted((load().get("labels") or {}).items()):
+        name = {"active": "구독 중", "ending": "해지 예약", "ended": "구독 끝남"}.get(rec.get("state"), "모름")
+        bits = [f"{lab}  {name}", _plan_name(rec.get("tier"))]
+        if rec.get("ends_at"):
+            bits.append(time.strftime("%m/%d %H:%M 까지", time.localtime(rec["ends_at"])))
+        if rec.get("down_to") and rec.get("down_at"):
+            bits.append(time.strftime("%m/%d %H:%M", time.localtime(rec["down_at"])) + f" 에 {_plan_name(rec['down_to']) or rec['down_to']} 로 내림")
+        if lab in gone:
+            bits.append("순환에서 뺌")
+        bits.append(time.strftime("(%m/%d %H:%M 읽음)", time.localtime(rec.get("at") or 0)))
+        lines.append("  ".join(b for b in bits if b))
+    return lines
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] == ["--sync"]:
+        print(json.dumps(sync(), ensure_ascii=False))
+    else:
+        print("\n".join(status_lines()) or "기록 없음. python reset_credits.py 로 읽습니다.")

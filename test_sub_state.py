@@ -1,0 +1,140 @@
+"""구독 상태로 계정을 빼고 넣는 판정 시험(sub_state.py, pool_state.is_retired). 모델·통신 없이 돈다.
+
+python test_sub_state.py
+"""
+import json
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+import pool_state as st
+import sub_state as ss
+
+FAILS = []
+COUNT = [0]
+
+
+def check(name, ok, detail=""):
+    COUNT[0] += 1
+    if not ok:
+        FAILS.append(name)
+    print(("  통과  " if ok else "  실패  ") + name + (f"  [{detail}]" if not ok and detail != "" else ""))
+
+
+MAX = {"capabilities": ["chat", "claude_max"], "rate_limit_tier": "default_claude_max_20x"}
+FREE = {"capabilities": ["chat"], "rate_limit_tier": "default_claude_ai"}
+NOW = 1_800_000_000.0
+
+
+def main():
+    # ---- classify ----
+    r = ss.classify(MAX, {"status": "active", "plan_ending_at": None, "next_charge_at": "2027-01-13T05:29:21Z"}, now=NOW)
+    check("유료 플랜이 붙어 있으면 구독 중", r["state"] == "active" and r["ends_at"] is None and r["next_charge_at"], r)
+    r = ss.classify(MAX, {"status": "active", "plan_ending_at": None,
+                          "scheduled_downgrade": {"plan_type": "max_5x_monthly", "date": "2026-12-25T14:09:35Z"}}, now=NOW)
+    check("플랜 내리기 예약은 구독 중이고 내릴 등급과 날짜를 적는다",
+          r["state"] == "active" and r["down_to"] == "max_5x_monthly" and r["down_at"] and r["ends_at"] is None, r)
+    r = ss.classify(MAX, {"status": "active", "plan_ending_at": "2026-12-25T14:09:35Z"}, now=NOW)
+    check("해지를 눌러 둔 계정은 해지 예약이고 끝나는 시각을 적는다", r["state"] == "ending" and r["ends_at"], r)
+    check("유료 플랜 없음 + 구독 상태 없음 + 토큰 거절이면 끝남",
+          ss.classify(FREE, {"status": "canceled"}, 403, now=NOW)["state"] == "ended")
+    check("구독 상세를 못 읽어도(404) 플랜 없음 + 토큰 거절이면 끝남", ss.classify(FREE, None, 401, now=NOW)["state"] == "ended")
+    check("플랜이 안 보여도 토큰 호출이 되면 끝남으로 보지 않는다", ss.classify(FREE, {"status": "canceled"}, 200, now=NOW)["state"] == "unknown")
+    check("토큰 호출을 못 해 봤으면 끝남으로 보지 않는다", ss.classify(FREE, None, None, now=NOW)["state"] == "unknown")
+    check("플랜이 안 보여도 구독 상태가 살아 있으면 구독 중", ss.classify(FREE, {"status": "active"}, 403, now=NOW)["state"] == "active")
+    check("조직을 못 읽었으면 토큰이 거절돼도 끝남으로 보지 않는다", ss.classify(None, None, 403, now=NOW)["state"] == "unknown")
+
+    # ---- ended_labels ----
+    data = {"labels": {"A": {"state": "active", "at": NOW}, "E": {"state": "ended", "at": NOW}}}
+    check("끝난 계정만 뺀다", ss.ended_labels(NOW, data) == ["E"])
+    data = {"labels": {"A": {"state": "active", "at": NOW}, "E": {"state": "ending", "ends_at": NOW + 100, "at": NOW}}}
+    check("해지 예약은 끝나는 시각 전에는 빼지 않는다", ss.ended_labels(NOW, data) == [])
+    check("해지 예약은 끝나는 시각부터 뺀다", ss.ended_labels(NOW + 100, data) == ["E"])
+    data = {"labels": {x: {"state": "ended", "at": NOW} for x in "ABC"}}
+    check("전부 끝났다고 나오면 응답 꼴이 바뀐 것으로 보고 아무도 빼지 않는다", ss.ended_labels(NOW, data) == [])
+    check("기록이 없으면 아무도 빼지 않는다", ss.ended_labels(NOW, {"labels": {}}) == [])
+
+    # ---- needs_reread ----
+    fresh = {"labels": {"A": {"state": "active", "at": NOW - 60}}}
+    check("갓 읽은 기록이면 다시 읽지 않는다", ss.needs_reread(NOW, fresh, known=["A"]) is False)
+    check("기록 없는 계정이 있으면 다시 읽는다", ss.needs_reread(NOW, fresh, known=["A", "B"]) is True)
+    check("6시간 넘게 묵었으면 다시 읽는다",
+          ss.needs_reread(NOW, {"labels": {"A": {"state": "active", "at": NOW - 7 * 3600}}}, known=["A"]) is True)
+    near = {"labels": {"A": {"state": "ending", "ends_at": NOW + 3600, "at": NOW - 2400}}}
+    check("해지 시각이 가까우면 30분 묵은 기록도 다시 읽는다", ss.needs_reread(NOW, near, known=["A"]) is True)
+    far = {"labels": {"A": {"state": "ending", "ends_at": NOW + 5 * 86400, "at": NOW - 2400}}}
+    check("해지 시각이 멀면 6시간까지는 기다린다", ss.needs_reread(NOW, far, known=["A"]) is False)
+
+    # ---- 파일·순환기 연결 ----
+    real = (ss.FILE, ss._notify, st.ACCOUNTS_FILE, st.CREDS_DIR, st.NAMESPACE)
+    sent = []
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        try:
+            ss.FILE = tmp / "sub_state.json"
+            ss._cache.update(mtime=None, data=None)
+            real_notify = ss._notify
+            import notify
+            real_send = notify.send
+            notify.send = lambda msg, urgent=False: sent.append(msg) or True
+            st.ACCOUNTS_FILE = tmp / "accounts.json"
+            st.CREDS_DIR = tmp / "creds"
+            st.CREDS_DIR.mkdir()
+            for x in ("A", "B", "E"):
+                (st.CREDS_DIR / f"{x}.json").write_text("{}", encoding="utf-8")
+            st.ACCOUNTS_FILE.write_text(json.dumps([{"label": x} for x in ("A", "B", "E")]), encoding="utf-8")
+
+            ss.record("A", ss.classify(MAX, {"status": "active"}), share=False)
+            ss.record("E", ss.classify(MAX, {"status": "active"}), share=False)
+            check("구독 중이면 순환 후보에 남는다", st.usable_labels() == ["A", "B", "E"], st.usable_labels())
+            check("처음 적을 때는 알리지 않는다", sent == [], sent)
+
+            ss.record("E", ss.classify(FREE, {"status": "canceled"}, 403), share=False)
+            check("구독이 끝나면 순환 후보에서 빠진다",
+                  st.usable_labels() == ["A", "B"] and st.retired_labels() == ["E"], st.usable_labels())
+            check("빠질 때 한 번 알린다", len(sent) == 1 and "E" in sent[0] and "뺐습니다" in sent[0], sent)
+
+            ss.record("E", ss.classify(FREE, None, None), share=False)
+            check("못 읽은 결과는 지난 기록을 덮지 않는다", st.retired_labels() == ["E"] and len(sent) == 1)
+
+            ss.record("E", ss.classify(MAX, {"status": "active"}), share=False)
+            check("다시 구독하면 손대지 않아도 후보로 돌아온다",
+                  st.usable_labels() == ["A", "B", "E"] and st.retired_labels() == [], st.usable_labels())
+            check("돌아올 때 한 번 알린다", len(sent) == 2 and "넣었습니다" in sent[1], sent)
+
+            soon = time.time() + 3600
+            ss.record("E", dict(ss.classify(MAX, {"status": "active"}), state="ending", ends_at=soon), share=False)
+            check("해지 예약은 끝나는 시각 전까지 후보에 남는다", "E" in st.usable_labels())
+            check("해지 예약은 끝나는 시각부터 후보에서 빠진다",
+                  st.is_retired({"label": "E"}, now=soon + 1) is True and st.is_retired({"label": "E"}, now=soon - 1) is False)
+
+            ss.record("E", ss.classify(FREE, None, 403), share=False)
+            st.NAMESPACE = "codex"
+            check("지피티 계정은 라벨이 같아도 이 기록으로 빼지 않는다", st.is_retired({"label": "E"}) is False)
+            st.NAMESPACE = "claude"
+            check("손으로 적은 retired 는 그대로 듣는다", st.is_retired({"label": "A", "retired": True}) is True)
+
+            # 다른 머신이 읽은 기록 받기
+            newer = {"state": "active", "at": time.time() + 50, "tier": "default_claude_max_5x"}
+            older = {"state": "ended", "at": 5}
+            got = ss.merge_shared([{"key": "sub:E", "value": json.dumps(newer)}, {"key": "sub:A", "value": json.dumps(older)},
+                                   {"key": "sub:codex:A", "value": json.dumps(newer)}, {"key": "usage:E", "value": "{}"},
+                                   {"key": "sub:B", "value": "깨진 값"}])
+            check("공유 기록은 더 새로 읽은 것만 받는다", got == ["E"] and st.retired_labels() == [], (got, st.retired_labels()))
+            check("등급 이름을 사람 말로 적는다", any("Max 5배" in l for l in ss.status_lines()), ss.status_lines())
+
+            ss.FILE.write_text("{깨진 파일", encoding="utf-8")
+            ss._cache.update(mtime=None, data=None)
+            check("기록 파일이 깨져도 아무도 빼지 않는다", st.retired_labels() == [])
+            notify.send = real_send
+        finally:
+            ss.FILE, ss._notify, st.ACCOUNTS_FILE, st.CREDS_DIR, st.NAMESPACE = real
+            ss._cache.update(mtime=None, data=None)
+
+    print(f"\n{COUNT[0] - len(FAILS)}/{COUNT[0]} 통과")
+    return 1 if FAILS else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

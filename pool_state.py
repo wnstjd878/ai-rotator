@@ -241,8 +241,27 @@ def retired_labels() -> list[str]:
     return [str(a["label"]).strip() for a in load_accounts() if is_retired(a)]
 
 
+def _sub_ended(account: dict, now: float | None = None) -> bool:
+    """claude.ai 에서 읽은 구독 상태가 '끝남'인 계정인가(sub_state.py, 2026-12-19).
+
+    날짜를 손으로 적지 않아도 구독이 실제로 끝나면 빠지고, 다시 구독하면 다음 읽기에서 돌아온다.
+    클로드 계정만 본다. 지피티 계정은 라벨이 같아도(A·B…) 이 기록과 상관없다.
+    """
+    if NAMESPACE != "claude":
+        return False
+    try:
+        import sub_state
+        if sub_state.FILE.parent != ACCOUNTS_FILE.parent:   # 다른 폴더의 계정 목록(시험·사본)에는 이 기록을 쓰지 않는다
+            return False
+        return sub_state.ended(str(account.get("label") or "").strip(), now)
+    except Exception:
+        return False
+
+
 def is_retired(account: dict, now: float | None = None) -> bool:
-    """해지해 뺀 계정인지. "retired": true 이거나 "retire_at" 시각이 지났으면 뺀다.
+    """해지해 뺀 계정인지. "retired": true 이거나 "retire_at" 시각이 지났거나, 실제 구독이 끝났으면 뺀다.
+
+    기본은 실제 구독 상태다(_sub_ended). retired·retire_at 은 읽기가 안 될 때 사람이 손으로 빼는 길로만 남긴다.
 
     retire_at 은 해지를 미리 눌러 둔 계정용이다(결제된 기간 끝까지는 쓰고 그 뒤부터 뺀다).
     값은 그 머신 시각 기준 "2026-12-26" 또는 "2026-12-26T00:00". 못 읽는 값이면 빼지 않는다
@@ -252,6 +271,8 @@ def is_retired(account: dict, now: float | None = None) -> bool:
     if not isinstance(account, dict):
         return False
     if account.get("retired"):
+        return True
+    if _sub_ended(account, now):
         return True
     raw = str(account.get("retire_at") or "").strip()
     if not raw:

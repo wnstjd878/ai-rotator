@@ -342,6 +342,7 @@ def main() -> int:
         try:
             import claude_pool
 
+            claude_pool._sub_sync()   # 구독 상태 기록 맞추기(30분에 한 번만 일한다)
             freed = claude_pool.sweep_stale_blocks()
             if freed:
                 print("낡은 계정 막힘 해제: " + ", ".join(freed))

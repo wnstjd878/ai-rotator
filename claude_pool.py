@@ -1528,6 +1528,18 @@ def sweep_stale_blocks(min_interval: float = 1800) -> list:
     return freed
 
 
+def _sub_sync() -> None:
+    """구독 상태 기록을 맞춘다(sub_state.sync, 30분에 한 번만 일한다). 실패해도 부른 쪽은 계속한다."""
+    try:
+        import sub_state
+        r = sub_state.sync()
+        if r.get("pulled") or r.get("reread"):
+            log("구독 상태: " + (("다른 머신 기록 받음 " + ", ".join(r["pulled"])) if r.get("pulled") else "")
+                + (" 계정 전용 크롬으로 다시 읽기 시작" if r.get("reread") else ""))
+    except Exception as exc:
+        log(f"구독 상태 맞추기 실패(무시): {type(exc).__name__}")
+
+
 def _tend_sweep() -> list:
     """창 지키기(3분마다)에서 막힌 계정을 30분에 한 번 다시 읽어, 실제로 열린 막힘을 걷는다.
 
@@ -1536,6 +1548,7 @@ def _tend_sweep() -> list:
     풀어도 본체 기록은 남는다(2026-12-17 C: 초기화권으로 살아난 계정이 본체에서 하루 반 막혀 있었다).
     30분 간격과 '막힌 계정만 조회' 는 sweep_stale_blocks 가 지킨다. 실패해도 창 지키기는 계속한다.
     """
+    _sub_sync()
     try:
         freed = sweep_stale_blocks()
     except Exception as exc:

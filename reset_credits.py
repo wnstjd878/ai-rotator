@@ -246,6 +246,24 @@ def _limits(u: dict) -> dict:
     return out
 
 
+def _read_sub(pg, org: dict, label: str) -> dict | None:
+    """그 계정의 구독 상세를 읽어 구독 상태 한 건으로 만든다(메일 확인을 통과한 뒤에만 불린다). 못 만들면 None.
+
+    유료 플랜도 없고 구독 상태도 살아 있지 않을 때만 그 계정 토큰으로 짧게 불러 본다. 그 호출까지 거절돼야 '끝남'이다.
+    """
+    try:
+        import sub_state
+        r = pg.evaluate("async u=>{const r=await fetch(u);let j=null;try{j=await r.json()}catch(e){};return [r.status,j]}",
+                        f"/api/organizations/{org['uuid']}/subscription_details")
+        details = r[1] if r[0] == 200 and isinstance(r[1], dict) else None
+        rec = sub_state.classify(org, details)
+        if rec["state"] == "unknown":
+            rec = sub_state.classify(org, details, sub_state.probe(label))
+        return rec
+    except Exception:
+        return None
+
+
 def _read_one(pg, label: str) -> dict:
     pg.goto("https://claude.ai/new", timeout=60000)
     for _ in range(25):
@@ -265,17 +283,18 @@ def _read_one(pg, label: str) -> dict:
     if not chat:
         return {"ok": False, "why": "구독 조직을 못 찾았습니다"}
     org = chat[0]
+    sub = _read_sub(pg, org, label)   # 구독이 살아 있는지(순환에서 빼고 넣는 근거, sub_state.py)
     r = pg.evaluate("async u=>{const r=await fetch(u);return [r.status, r.status===200? await r.json(): null]}",
                     f"/api/organizations/{org['uuid']}/usage?at_wall=1")
     if r[0] != 200 or not isinstance(r[1], dict):
-        return {"ok": False, "why": f"사용량 조회 실패(응답 {r[0]})"}
+        return {"ok": False, "why": f"사용량 조회 실패(응답 {r[0]})", "sub": sub}
     u = r[1]
     ce = u.get("cedar_ember") or {}
     jt = u.get("juniper_tide") or {}
     sd = u.get("seven_day") or {}
     grants = [_grant(g) for g in (ce.get("grants") or []) if isinstance(g, dict)]
     out = {
-        "ok": True, "tier": str(org.get("rate_limit_tier") or ""),
+        "ok": True, "tier": str(org.get("rate_limit_tier") or ""), "sub": sub,
         "weekly": sd.get("utilization"), "weeklyReset": sd.get("resets_at") or "",
         "grants": grants, "limits": _limits(u), "left": sum(g["left"] for g in grants), "nextGrantId": ce.get("next_grant_id") or "",
         "atLimit": bool(ce.get("at_limit")),
@@ -531,6 +550,12 @@ def main(argv: list[str]) -> int:
                 continue
             r = read_label(lab)
             r["at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+            if isinstance(r.get("sub"), dict):   # 구독 상태를 따로 적는다. 순환기·AI 오피스가 이 기록으로 끝난 계정을 뺀다
+                try:
+                    import sub_state
+                    r["sub"] = sub_state.record(lab, r["sub"])
+                except Exception:
+                    pass
             if lab == claimed:
                 ub = unblock_after_claim(lab, r.get("limits") if r.get("ok") else None)
                 print("UNBLOCK " + json.dumps(ub, ensure_ascii=False), flush=True)
