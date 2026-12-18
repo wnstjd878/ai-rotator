@@ -65,6 +65,11 @@ while ($true) {
         # 인자를 같이 넘긴다 — 그래야 --model 을 보고 그 모델 칸(예: Fable)까지 확인한다.
         # 인자에 없으면 순환기가 settings.json 에 고정된 모델을 대신 본다.
         python $POOL --ensure @runArgs
+        if ($LASTEXITCODE -eq 4) {
+            # 지금 계정의 구독이 끝났고 갈아탈 계정도 없다. 끝난 계정으로 켜지 않는다.
+            Write-Host "[자동순환] 지금 계정의 구독이 끝났고 쓸 수 있는 다른 계정이 없어 켜지 않습니다. 계정 상태를 확인하세요 (cs)." -ForegroundColor Red
+            break
+        }
     }
     # 계정이 정해진 뒤에 이 창의 모델 칸을 표시한다(같은 번호로 다시 부르면 갱신된다).
     # CLAUDE_CONFIG_DIR 이 자리 폴더면 표시에 자리 이름도 같이 적힌다.

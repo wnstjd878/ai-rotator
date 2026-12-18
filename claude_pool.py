@@ -698,6 +698,7 @@ def _left_below_full(bucket: str) -> bool:
     return True
 
 
+ENSURE_ENDED = 4      # ensure_usable 종료코드: 지금 계정의 구독이 끝났고 갈아탈 계정도 없다(창을 켜지 않는다)
 ENSURE_SWITCHED = 3   # ensure_usable 종료코드: 갈아탔다(0 은 그대로, 2 는 갈아탈 데 없음)
 
 # 떠 있는 창을 미리 넘기는 문턱(%). 창은 한도 거절을 받으면 하던 작업이 멈추고 사람 입력을
@@ -772,7 +773,9 @@ def ensure_usable(model: str | None = None, *, bucket: str | None = None,
         reclaimed = _reclaim_locked(state, bucket)
         left = _leave_retired(state, bucket, strict=keep_windows)
         if left is RETIRED_NO_NEXT:
-            return 2   # 구독이 끝난 계정뿐이고 갈아탈 데가 없다. 0 을 돌려주면 부른 쪽이 그 계정으로 그대로 켠다
+            # 구독이 끝난 계정뿐이고 갈아탈 데가 없다. 한도로 갈아탈 데 없음(2)과 구분한다: 2 는 켜면 한도 안내라도 나오지만
+            # 이쪽은 끝난 계정으로 켜는 것이라 창을 켜는 코드(ccauto)가 이 값을 받으면 켜지 않는다
+            return ENSURE_ENDED
         if left is RETIRED_SWITCH_FAIL:
             return 1
         reclaimed = left or reclaimed

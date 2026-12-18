@@ -43,6 +43,9 @@ def main():
     r = ss.classify(FREE, {"status": None, "x": 1}, 403, now=NOW)
     check("플랜이 안 보이고 토큰이 거절돼도 계정 화면이 끝났다고 말하지 않으면 모름 + 확인 요청 표시",
           r["state"] == "unknown" and r["suspect"] is True, r)
+    check("처음 보는 상태 이름은 토큰 확인이 안 돼도 끝남으로 보지 않는다",
+          ss.classify(FREE, {"status": "paused_for_review"}, None, now=NOW)["state"] == "unknown"
+          and ss.classify(FREE, {"status": "paused_for_review"}, 403, now=NOW)["state"] == "unknown")
     check("구독 중인 계정에는 확인 요청 표시가 없다", ss.classify(MAX, {"status": "active"}, 403, now=NOW)["suspect"] is False)
     check("구독 상세가 200 인데 본문이 비었으면 토큰이 거절돼도 끝남으로 보지 않는다", ss.classify(FREE, None, 401, now=NOW)["state"] == "unknown")
     check("구독 상세를 못 읽었으면 유료 플랜이 보여도 모름(해지 예약 시각을 덮지 않게)",
@@ -63,6 +66,15 @@ def main():
           ss.classify(FREE, None, 401, now=NOW, details_status=0)["state"] == "unknown")
     check("구독이 없다는 응답(404)이면 토큰 거절과 합쳐 끝남",
           ss.classify(FREE, None, 401, now=NOW, details_status=404)["state"] == "ended")
+
+    # 창을 켜는 두 스크립트는 종료 코드 4 를 받으면 claude 를 켜기 전에 멈춘다
+    here = Path(__file__).parent
+    ps1 = (here / "ccauto.ps1").read_text(encoding="utf-8-sig"); sh = (here / "ccauto.sh").read_text(encoding="utf-8")
+    i1 = ps1.find("$LASTEXITCODE -eq 4"); i2 = sh.find('"$?" -eq 4')
+    check("ccauto.ps1 은 구독 끝남 코드(4)면 claude 를 켜기 전에 멈춘다",
+          0 < i1 < ps1.find("\n    claude @runArgs") and "break" in ps1[i1:i1 + 400], i1)
+    check("ccauto.sh 는 구독 끝남 코드(4)면 claude 를 켜기 전에 멈춘다",
+          0 < i2 < sh.find('"$CLAUDE_BIN" "${run_args[@]}"') and "break" in sh[i2:i2 + 300], i2)
 
     # ---- ended_labels ----
     real_who = ss._who
@@ -301,6 +313,10 @@ def main():
                 with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                     check("갈아탈 계정이 없으면 없다고 돌려준다(그 계정으로 그대로 켜지 않게)",
                           claude_pool._leave_retired(state, None) is claude_pool.RETIRED_NO_NEXT)
+                st.save_state(state)
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    rc_end = claude_pool.ensure_usable(None)
+                check("켜기 직전 확인은 끝난 계정뿐이면 전용 종료 코드(4)를 돌려준다", rc_end == claude_pool.ENSURE_ENDED == 4, rc_end)
                 seen = {}
                 claude_pool._pick_account = lambda s_, exclude=None, bucket=None, strict=False: seen.update(strict=strict) or "A"
                 claude_pool._switch = lambda nxt, leaving=None: False

@@ -46,6 +46,7 @@ BASE = Path(__file__).resolve().parent
 FILE = BASE / "sub_state.json"
 
 LIVE_STATUS = ("active", "trialing", "past_due")   # 구독이 살아 있는 상태 이름
+ENDED_STATUS = ("canceled", "cancelled", "expired", "ended", "inactive", "unpaid", "incomplete_expired")   # 구독이 끝났다는 뜻이 분명한 상태 이름
 SYNC_GAP = 30 * 60          # sync 가 실제로 일하는 간격
 REREAD_AGE = 6 * 3600       # 기록이 이보다 묵으면 다시 읽는다
 ALIVE_FRESH = 3 * 86400    # '구독 중' 기록이 이보다 묵으면 손으로 적은 retire_at 을 누르지 못한다
@@ -91,7 +92,8 @@ def classify(org: dict | None, details: dict | None, probe_status: int | None = 
     # 끝났다는 근거는 계정 화면이 주는 것만 쓴다: 구독 상세가 살아 있지 않은 상태 이름을 주거나(예: canceled), 구독이 없다고(404) 답함.
     # 토큰 호출 거절(401·403)은 근거로 쓰지 않는다. 토큰이 만료됐거나 그 모델 권한이 없어도 같은 응답이 온다(코덱스 검수 2026-12-19).
     # 반대로 토큰 호출이 되면(200) 계정이 살아 있는 것이므로 끝남으로 보지 않는다.
-    said_ended = (read and bool(status) and not live) or details_status == 404
+    # 상태 이름은 끝났다는 뜻이 분명한 것만 인정한다. 처음 보는 이름은 모름으로 둔다(새 상태값이 생겨도 멀쩡한 계정을 빼지 않게)
+    said_ended = (read and status in ENDED_STATUS) or details_status == 404
     suspect = False
     if read and (paid or live):
         state = "ending" if ends_at else "active"
