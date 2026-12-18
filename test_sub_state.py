@@ -126,6 +126,20 @@ def main():
     class _Pg:   # 초기화권을 쓸 때도 읽을 때와 같은(유료) 조직을 고른다
         def evaluate(self, *a):
             return [200, [dict(FREE, uuid="free-org"), dict(MAX, uuid="paid-org")]]
+    class _PgSub:
+        def evaluate(self, *a):
+            return [200, {"status": "canceled"}]
+    real_probe = ss.probe
+    ss.probe = lambda label: (time.sleep(1.2), 403)[1]
+    t0 = time.time()
+    try:
+        rr = rc0._read_sub(_PgSub(), dict(FREE, uuid="o"), "A")
+    finally:
+        ss.probe = real_probe
+    check("토큰 확인이 늦게 끝나도 관측 시각은 구독 상세를 받은 때다", rr and rr["at"] <= round(t0) + 1, (rr or {}).get("at"))
+    two = [dict(MAX, uuid="team-org"), dict(MAX, uuid="mine-org")]
+    check("초기화권을 쓴 조직이 있으면 다시 읽을 때 그 조직을 고른다(목록 순서가 바뀌어도)",
+          rc0._pick_org(two, "mine-org")["uuid"] == "mine-org" and rc0._pick_org(list(reversed(two)), "mine-org")["uuid"] == "mine-org")
     check("초기화권 쓰기도 유료 조직으로 보낸다", rc0._org(_Pg()) == "paid-org", rc0._org(_Pg()))
     real_lock = rc0.LOCK
     with tempfile.TemporaryDirectory() as t1:

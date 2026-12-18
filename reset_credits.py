@@ -252,9 +252,15 @@ def _limits(u: dict) -> dict:
     return out
 
 
-def _pick_org(chat: list) -> dict:
-    """구독 조직 고르기. 유료 플랜이 붙은 조직이 있으면 그것, 없으면 첫 번째.
+CLAIMED_ORG: dict = {}   # 이번 실행에서 초기화권을 쓴 조직(라벨 → 조직 번호). 다시 읽을 때 같은 조직을 고른다
+
+
+def _pick_org(chat: list, prefer: str | None = None) -> dict:
+    """구독 조직 고르기. prefer(초기화권을 쓴 조직)가 목록에 있으면 그것, 다음은 유료 플랜이 붙은 조직, 없으면 첫 번째.
     무료 개인 조직이 유료 조직보다 앞에 오는 계정에서 '플랜 없음'으로 잘못 읽지 않게 한다(코덱스 검수 2026-12-19)."""
+    for o in chat:
+        if prefer and str(o.get("uuid") or "") == prefer:
+            return o
     try:
         import sub_state
         for o in chat:
@@ -277,9 +283,10 @@ def _read_sub(pg, org: dict, label: str) -> dict | None:
                         f"/api/organizations/{org['uuid']}/subscription_details")
         details = r[1] if r[0] == 200 and isinstance(r[1], dict) else None
         code = 0 if (r[0] == 200 and details is None) else r[0]   # 200 인데 본문이 객체가 아니면 읽힌 것으로 치지 않는다
-        rec = sub_state.classify(org, details, details_status=code)
+        seen_at = time.time()   # 관측 시각은 구독 상세를 받은 때로 고정한다. 토큰 확인이 늦게 끝나도 더 새 관측으로 치지 않는다
+        rec = sub_state.classify(org, details, now=seen_at, details_status=code)
         if sub_state.wants_probe(org, details, code):   # 플랜도 구독도 안 보일 때만 토큰으로 불러 본다
-            rec = sub_state.classify(org, details, sub_state.probe(label), details_status=code)
+            rec = sub_state.classify(org, details, sub_state.probe(label), now=seen_at, details_status=code)
         return rec
     except Exception as exc:
         print(f"[reset_credits] {label}: 구독 상태를 못 읽음({type(exc).__name__})")
@@ -287,6 +294,11 @@ def _read_sub(pg, org: dict, label: str) -> dict | None:
 
 
 def _read_one(pg, label: str) -> dict:
+    try:   # 메일 확인보다 먼저 이 라벨에 배정된 계정을 잡아 둔다. 저장할 때 달라져 있으면 적지 않는다(코덱스 검수 2026-12-19)
+        import sub_state as _ss
+        who0 = _ss._who(label)
+    except Exception:
+        who0 = None
     pg.goto("https://claude.ai/new", timeout=60000)
     for _ in range(25):
         t = pg.title() or ""
@@ -304,12 +316,7 @@ def _read_one(pg, label: str) -> dict:
     chat = [o for o in orgs[1] if "chat" in (o.get("capabilities") or [])]
     if not chat:
         return {"ok": False, "why": "구독 조직을 못 찾았습니다"}
-    org = _pick_org(chat)
-    try:   # 조회를 시작할 때 이 라벨에 배정된 계정. 저장할 때 달라져 있으면 적지 않는다
-        import sub_state as _ss
-        who0 = _ss._who(label)
-    except Exception:
-        who0 = None
+    org = _pick_org(chat, CLAIMED_ORG.get(label))
     sub = _read_sub(pg, org, label)   # 구독이 살아 있는지(순환에서 빼고 넣는 근거, sub_state.py)
     if isinstance(sub, dict):   # 읽자마자 적는다. 뒤의 사용량 조회가 실패하거나 멈춰도 구독 상태는 남는다(코덱스 검수 2026-12-19)
         try:
@@ -373,6 +380,7 @@ def _claim_one(pg, label: str, grant_id: str) -> dict:
     org = pre.get("_org") or _org(pg)   # 방금 초기화권을 확인한 그 조직에 쓴다(목록을 다시 받아 고르면 순서가 바뀔 수 있다)
     if not org:
         return {"ok": False, "why": "claude.ai 조직을 못 찾았습니다"}
+    CLAIMED_ORG[label] = org   # 쓴 뒤 다시 읽을 때도 이 조직의 사용량으로 막힘을 푼다
     st, j = pg.evaluate(CLAIM_JS, [org, {"program": "cedar_ember", "grant_id": grant_id, "request_id": uuid.uuid4().hex}])
     j = j if isinstance(j, dict) else {}
     res = str(j.get("result") or "")
