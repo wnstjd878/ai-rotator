@@ -712,6 +712,24 @@ NUDGE_PCT = 100.0
 TEND_REVIVE_GAP = 1800
 
 
+def _leave_retired(state: dict, bucket: str | None = None):
+    """(잠금 안에서) 지금 계정이 구독이 끝났거나 손으로 뺀 계정이면 사용량을 묻기 전에 갈아탄다. 바꿨으면 새 라벨.
+
+    아래 확인은 사용량을 못 읽으면 지금 계정을 그대로 둔다. 구독이 끝난 계정은 조회가 거절되므로 그 길로 빠져
+    다른 계정이 있어도 끝난 계정에 눌러앉는다(코덱스 검수 2026-12-19).
+    """
+    cur = state.get("current")
+    if not cur or cur not in st.retired_labels():
+        return None
+    nxt = _pick_account(state, exclude=cur, bucket=bucket)
+    if nxt is None or not _switch(nxt, leaving=cur):
+        return None
+    st.set_current(state, nxt, f"{cur} → {nxt} (구독이 끝난 계정이라 교체)")
+    st.save_state(state)
+    log(f"'{cur}' 는 구독이 끝나 '{nxt}' 로 교체")
+    return nxt
+
+
 def ensure_usable(model: str | None = None, *, bucket: str | None = None,
                   keep_windows: bool = False, threshold: float = 100.0) -> int:
     """켜기 직전 확인. 지금 계정이 이미 다 찼으면 켜기 전에 다음 계정으로 바꾼다.
@@ -745,6 +763,7 @@ def ensure_usable(model: str | None = None, *, bucket: str | None = None,
         # 앞순위 계정이 풀렸으면 먼저 되돌린다(대화형 cc 도 이 경로로 켜진다).
         # 되돌린 계정이 아직 다 찬 상태면 바로 아래 확인이 다시 넘겨준다.
         reclaimed = _reclaim_locked(state, bucket)
+        reclaimed = _leave_retired(state, bucket) or reclaimed
         # 다음 계정도 이미 소진돼 있을 수 있다. 쓸 만한 계정이 나올 때까지 이어서 건너뛴다.
         last_resort = False
         for _ in range(len(st.account_labels()) + 1):

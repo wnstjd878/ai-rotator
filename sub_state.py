@@ -47,6 +47,7 @@ FILE = BASE / "sub_state.json"
 LIVE_STATUS = ("active", "trialing", "past_due")   # 구독이 살아 있는 상태 이름
 SYNC_GAP = 30 * 60          # sync 가 실제로 일하는 간격
 REREAD_AGE = 6 * 3600       # 기록이 이보다 묵으면 다시 읽는다
+ALIVE_FRESH = 3 * 86400    # '구독 중' 기록이 이보다 묵으면 손으로 적은 retire_at 을 누르지 못한다
 NEAR_END = 6 * 3600         # 해지 시각 앞뒤 이 시간 안에는 30분마다 다시 읽는다
 SHARED_PREFIX = "sub:"
 
@@ -240,7 +241,12 @@ def alive(label: str, now: float | None = None) -> bool:
     """구독이 살아 있다고 확인된 계정인가(기록이 있고 지금 빠질 상태가 아님). 기록이 없으면 False."""
     rec = (load().get("labels") or {}).get(str(label))
     now = time.time() if now is None else now
-    return isinstance(rec, dict) and rec.get("state") in ("active", "ending") and not _gone(rec, now)
+    if not isinstance(rec, dict) or rec.get("state") not in ("active", "ending") or _gone(rec, now):
+        return False
+    try:   # 오래된 '구독 중' 기록으로 손으로 적은 날짜를 끝없이 누르지 않는다. 다시 읽기가 며칠째 실패하면 날짜가 다시 듣는다
+        return now - float(rec.get("at") or 0) < ALIVE_FRESH
+    except (TypeError, ValueError):
+        return False
 
 
 def ended(label: str, now: float | None = None) -> bool:

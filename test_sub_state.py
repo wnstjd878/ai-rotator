@@ -88,6 +88,20 @@ def main():
     import reset_credits as rc0
     check("유료 조직이 뒤에 있어도 그 조직을 고른다", rc0._pick_org([FREE, MAX]) is MAX and rc0._pick_org([FREE]) is FREE)
     check("유료 플랜 판정", ss.is_paid(MAX) and not ss.is_paid(FREE) and not ss.is_paid(None))
+
+    class _Pg:   # 초기화권을 쓸 때도 읽을 때와 같은(유료) 조직을 고른다
+        def evaluate(self, *a):
+            return [200, [dict(FREE, uuid="free-org"), dict(MAX, uuid="paid-org")]]
+    check("초기화권 쓰기도 유료 조직으로 보낸다", rc0._org(_Pg()) == "paid-org", rc0._org(_Pg()))
+    real_lock = rc0.LOCK
+    with tempfile.TemporaryDirectory() as t1:
+        rc0.LOCK = Path(t1) / "l"
+        first, second = rc0._take_lock(), rc0._take_lock()
+        check("대기 파일은 한 실행만 잡는다", first is True and second is False, (first, second))
+        import os as _os
+        _os.utime(rc0.LOCK, (time.time() - 1000, time.time() - 1000))
+        check("15분 넘게 묵은 대기 파일은 치우고 잡는다", rc0._take_lock() is True)
+    rc0.LOCK = real_lock
     real_wait = rc0.CLAIM_WAIT
     with tempfile.TemporaryDirectory() as t0:
         rc0.CLAIM_WAIT = Path(t0) / "w"
@@ -214,10 +228,28 @@ def main():
                     moved = claude_pool._switch_if_blocked(st.load_state())
                 check("구독이 끝난 계정에 앉아 있으면 부르기 전에 다른 계정으로 옮긴다",
                       moved == "A" and st.load_state().get("current") == "A", (moved, st.load_state().get("current")))
-                state = st.load_state(); state["current"] = "B"; st.save_state(state)
+                # 앞순위로 되돌리기를 방금 시도한 것으로 두어도(대기 중) 구독이 끝난 계정은 옮긴다
+                state = st.load_state(); state["current"] = "E"; st.note_reclaim(state); st.save_state(state)
                 with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-                    kept2 = claude_pool._switch_if_blocked(st.load_state())
-                check("구독 중인 계정이면 그대로 둔다", kept2 == "B", kept2)
+                    moved2 = claude_pool._switch_if_blocked(st.load_state())
+                check("앞순위 되돌리기 대기 중이어도 구독이 끝난 계정은 옮긴다", moved2 == "A", moved2)
+                real_better = st.better_candidate
+                st.better_candidate = lambda *a, **k: None   # 순서상 앞선 계정으로 되돌리기는 이 시험의 대상이 아니다
+                try:
+                    state = st.load_state(); state["current"] = "B"; st.save_state(state)
+                    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                        kept2 = claude_pool._switch_if_blocked(st.load_state())
+                    check("구독 중인 계정이면 그대로 둔다", kept2 == "B", kept2)
+                finally:
+                    st.better_candidate = real_better
+                # 켜기 직전 확인: 사용량을 못 읽어도 구독이 끝난 계정에서는 떠난다
+                state = st.load_state(); state["current"] = "E"
+                with st.with_lock(), contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    left = claude_pool._leave_retired(state, None)
+                check("켜기 직전 확인은 사용량 조회 전에 구독이 끝난 계정을 떠난다",
+                      left == "A" and st.load_state().get("current") == "A", (left, st.load_state().get("current")))
+                state = st.load_state(); state["current"] = "B"
+                check("구독 중인 계정에서는 아무것도 안 한다", claude_pool._leave_retired(state, None) is None)
                 import slot_pool
                 check("구독이 끝난 계정은 창도 붙들지 않는다", slot_pool.window_can_keep(st.load_state(), "E", slot_pool.BUCKETS[0]) is False)
             finally:
@@ -230,6 +262,11 @@ def main():
             check("손으로 적은 retired 는 그대로 듣는다", st.is_retired({"label": "A", "retired": True}) is True)
             check("구독이 살아 있다고 읽힌 계정은 옛 날짜(retire_at)가 지났어도 빼지 않는다",
                   st.is_retired({"label": "A", "retire_at": "2000-01-01"}) is False)
+            old_rec = dict(ss.classify(MAX, {"status": "active"}), at=time.time() - 4 * 86400)
+            with ss._locked():
+                data = ss._fresh(); data["labels"]["A"] = old_rec; ss._save(data)
+            check("나흘 묵은 '구독 중' 기록은 retire_at 을 누르지 못한다", st.is_retired({"label": "A", "retire_at": "2000-01-01"}) is True)
+            ss.record("A", ss.classify(MAX, {"status": "active"}), share=False)
             check("구독 기록이 없는 계정은 retire_at 을 그대로 듣는다",
                   st.is_retired({"label": "B", "retire_at": "2000-01-01"}) is True)
             check("구독이 끝난 계정은 retire_at 이 앞날이어도 뺀다",

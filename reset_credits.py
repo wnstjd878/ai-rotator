@@ -341,7 +341,7 @@ def _org(pg):
     if orgs[0] != 200 or not isinstance(orgs[1], list):
         return None
     chat = [o for o in orgs[1] if "chat" in (o.get("capabilities") or [])]
-    return chat[0]["uuid"] if chat else None
+    return _pick_org(chat)["uuid"] if chat else None   # 읽을 때(_read_one)와 같은 조직에 쓴다
 
 
 def _claim_one(pg, label: str, grant_id: str) -> dict:
@@ -541,6 +541,34 @@ def unblock_after_claim(label: str, limits: dict | None) -> dict:
     return out
 
 
+def _take_lock() -> bool:
+    """대기 파일을 '없을 때만 만들기' 한 동작으로 잡는다. 잡았으면 True.
+
+    예전에는 있는지 보고 나서 따로 썼다. 예약 조회(sub_state.sync)가 생기면서 사람이 시킨 조회·초기화권 뒤 다시 읽기와
+    같은 순간에 시작할 수 있게 됐고, 둘 다 통과하면 같은 임시 파일에 쓴다(코덱스 검수 2026-12-19).
+    15분 넘게 묵은 파일은 죽은 실행이 남긴 것으로 보고 치운 뒤 한 번 더 잡아 본다.
+    """
+    for _ in range(2):
+        try:
+            fd = os.open(str(LOCK), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            try:
+                if time.time() - LOCK.stat().st_mtime < 900:
+                    return False
+                LOCK.unlink()
+            except OSError:
+                pass   # 그 사이 사라졌으면 다시 잡아 본다
+            continue
+        except OSError:
+            return False
+        try:
+            os.write(fd, str(os.getpid()).encode())
+        finally:
+            os.close(fd)
+        return True
+    return False
+
+
 def _claim_waiting() -> bool:
     """초기화권을 쓴 실행이 지금 기다리는 중인가(표시가 5분 안에 찍힌 것만 믿는다)."""
     try:
@@ -575,11 +603,10 @@ def main(argv: list[str]) -> int:
                 CLAIM_WAIT.unlink()
             except OSError:
                 pass
-        if LOCK.exists() and time.time() - LOCK.stat().st_mtime < 900:
-            print("[reset_credits] 이미 도는 중" + (" (초기화권은 썼고, 순환기 막힘은 30분 안에 주기 작업이 풉니다)" if claimed else "")); return 0
-        LOCK.write_text(str(os.getpid()), encoding="utf-8")
     except Exception:
         pass
+    if not _take_lock():   # 못 잡았으면 읽지 않는다(잡은 실행만 아래 finally 에서 지운다)
+        print("[reset_credits] 이미 도는 중" + (" (초기화권은 썼고, 순환기 막힘은 30분 안에 주기 작업이 풉니다)" if claimed else "")); return 0
     try:
         try:
             data = json.loads(OUT.read_text(encoding="utf-8"))
