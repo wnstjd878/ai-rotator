@@ -8,9 +8,9 @@
 판정(classify):
       active  유료 플랜이 붙어 있거나 구독 상태가 살아 있음
       ending  해지를 눌러 둠(plan_ending_at 있음). 그 시각까지는 쓰고, 지나면 뺀다
-      ended   claude.ai 에 유료 플랜이 없고 + 구독 상세가 읽혔는데(200) 살아 있지 않거나 구독이 없고(404) + 그 계정 토큰 호출이 거절(401·403)됨.
+      ended   claude.ai 에 유료 플랜이 없고 + 구독 상세가 읽혔는데(200, 객체) 살아 있지 않거나 구독이 없고(404) + 그 계정 토큰 호출이 거절(401·403)됨.
               셋이 다 맞을 때만 끝난 것으로 본다(멀쩡한 계정을 잘못 빼면 그 계정이 논다)
-      unknown 그 밖(못 읽음, 신호가 엇갈림). 빼지 않는다
+      unknown 그 밖(구독 상세를 못 읽음, 신호가 엇갈림). 빼지 않고, 지난 기록도 덮지 않고, 공유 칠판에도 올리지 않는다
       플랜 내리기(scheduled_downgrade)는 구독이 이어지는 것이라 빼지 않고 등급·날짜만 적는다.
 실행 시점: reset_credits.py 가 계정 전용 크롬으로 claude.ai 를 읽을 때마다 같이 적는다(AI 오피스가 한도 탭을 볼 때 1시간에 한 번).
       창 지키기(claude_pool --tend, 3분)와 usage_alert 가 sync() 를 부른다. sync 는 30분에 한 번만 일한다:
@@ -78,11 +78,14 @@ def classify(org: dict | None, details: dict | None, probe_status: int | None = 
     live = status in LIVE_STATUS
     ends_at = _epoch(details.get("plan_ending_at"))
     down = details.get("scheduled_downgrade") if isinstance(details.get("scheduled_downgrade"), dict) else {}
-    if paid or live:
+    read = details_status == 200 and bool(details)   # 구독 상세가 실제로 읽혔다
+    if read and (paid or live):
         state = "ending" if ends_at else "active"
-    elif org and details_status in (200, 404) and probe_status in (401, 403):
+    elif org and not paid and not live and (read or details_status == 404) and probe_status in (401, 403):
         state = "ended"
     else:
+        # 구독 상세를 못 읽었으면 유료 플랜이 보여도 모름으로 둔다. 구독 중으로 적으면 이미 읽어 둔
+        # 해지 예약 시각이 지워지고 그 시각 앞뒤의 다시 읽기도 건너뛴다(코덱스 검수 2026-12-19)
         state = "unknown"
     return {
         "state": state, "ends_at": ends_at, "tier": tier,
@@ -90,6 +93,15 @@ def classify(org: dict | None, details: dict | None, probe_status: int | None = 
         "next_charge_at": _epoch(details.get("next_charge_at")),
         "at": round(time.time() if now is None else now),
     }
+
+
+def wants_probe(org, details, details_status) -> bool:
+    """토큰으로 불러 볼 차례인가. 조직은 읽혔고 유료 플랜도 살아 있는 구독도 안 보이는데, 구독 상세가 읽혔거나(200) 구독이 없다고(404) 할 때만."""
+    if not isinstance(org, dict) or not org or details_status not in (200, 404):
+        return False
+    if details_status == 200 and not (isinstance(details, dict) and details):
+        return False
+    return classify(org, details, None, details_status=details_status)["state"] == "unknown"
 
 
 def probe(label: str) -> int | None:
@@ -267,9 +279,11 @@ def record(label: str, rec: dict, share: bool = True) -> dict:
         data["labels"][label] = rec
         _save(data)
     _notify(label, before, rec)
-    if share:
+    if share and rec.get("state") in ("active", "ending", "ended"):   # 모름은 이 머신에만 둔다(남의 확정 기록을 덮지 않게)
         try:
             import shared_state
+            if _shared_newer(shared_state, label, rec):
+                return rec
             shared_state._request("POST", shared_state.META_TABLE, body=[{
                 "key": SHARED_PREFIX + label, "value": json.dumps(rec, ensure_ascii=False),
                 "updated_at": shared_state._to_iso(time.time())}],
@@ -277,6 +291,17 @@ def record(label: str, rec: dict, share: bool = True) -> dict:
         except Exception as exc:
             _log(f"{label} 기록을 공유 칠판에 못 올림({type(exc).__name__})")
     return rec
+
+
+def _shared_newer(shared_state, label: str, rec: dict) -> bool:
+    """공유 칠판에 이미 더 새로 읽은 기록이 있는가. 있으면 올리지 않는다."""
+    import urllib.parse
+    q = urllib.parse.quote(SHARED_PREFIX + label, safe="")
+    cur = shared_state._request("GET", shared_state.META_TABLE, params=f"key=eq.{q}&select=value")
+    try:
+        return bool(cur) and float(json.loads(cur[0].get("value") or "{}").get("at") or 0) > float(rec.get("at") or 0)
+    except (ValueError, TypeError, AttributeError):
+        return False
 
 
 def merge_shared(rows: list | None) -> list[str]:
@@ -358,6 +383,7 @@ def sync(now: float | None = None) -> dict:
             known = _known()
             if needs_reread(now, known=known):
                 subprocess.Popen([sys.executable, str(BASE / "reset_credits.py")], cwd=str(BASE),
+                                 env=dict(os.environ, RESET_CREDITS_NO_CLOSE="1"),   # 예약 조회는 떠 있는 크롬 창을 닫지 않는다
                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
                 out["reread"] = True

@@ -39,7 +39,15 @@ def main():
     check("해지를 눌러 둔 계정은 해지 예약이고 끝나는 시각을 적는다", r["state"] == "ending" and r["ends_at"], r)
     check("유료 플랜 없음 + 구독 상태 없음 + 토큰 거절이면 끝남",
           ss.classify(FREE, {"status": "canceled"}, 403, now=NOW)["state"] == "ended")
-    check("구독 상세를 못 읽어도(404) 플랜 없음 + 토큰 거절이면 끝남", ss.classify(FREE, None, 401, now=NOW)["state"] == "ended")
+    check("구독 상세가 200 인데 본문이 비었으면 토큰이 거절돼도 끝남으로 보지 않는다", ss.classify(FREE, None, 401, now=NOW)["state"] == "unknown")
+    check("구독 상세를 못 읽었으면 유료 플랜이 보여도 모름(해지 예약 시각을 덮지 않게)",
+          ss.classify(MAX, None, None, now=NOW, details_status=500)["state"] == "unknown"
+          and ss.classify(MAX, None, None, now=NOW, details_status=0)["state"] == "unknown")
+    check("토큰으로 불러 볼 때: 플랜 없음 + 구독 상세가 읽혔거나 구독 없음(404)",
+          ss.wants_probe(FREE, {"status": "canceled"}, 200) and ss.wants_probe(FREE, None, 404))
+    check("토큰으로 안 불러 볼 때: 유료 플랜이 있음, 조회 실패, 본문 깨짐, 조직 못 읽음",
+          not ss.wants_probe(MAX, {"status": "active"}, 200) and not ss.wants_probe(FREE, None, 500)
+          and not ss.wants_probe(FREE, None, 200) and not ss.wants_probe(None, None, 404))
     check("플랜이 안 보여도 토큰 호출이 되면 끝남으로 보지 않는다", ss.classify(FREE, {"status": "canceled"}, 200, now=NOW)["state"] == "unknown")
     check("토큰 호출을 못 해 봤으면 끝남으로 보지 않는다", ss.classify(FREE, None, None, now=NOW)["state"] == "unknown")
     check("플랜이 안 보여도 구독 상태가 살아 있으면 구독 중", ss.classify(FREE, {"status": "active"}, 403, now=NOW)["state"] == "active")
@@ -75,6 +83,25 @@ def main():
     check("해지 시각이 가까우면 30분 묵은 기록도 다시 읽는다", ss.needs_reread(NOW, near, known=["A"]) is True)
     far = {"labels": {"A": {"state": "ending", "ends_at": NOW + 5 * 86400, "at": NOW - 2400}}}
     check("해지 시각이 멀면 6시간까지는 기다린다", ss.needs_reread(NOW, far, known=["A"]) is False)
+
+    # ---- 예약 조회는 떠 있는 크롬 창을 닫지 않는다 ----
+    import os
+    import reset_credits as rc
+    real_rc = (rc._lock_holders, rc._proc_age_sec, rc.subprocess.run)
+    killed = []
+    try:
+        rc._lock_holders = lambda prof: [4321]
+        rc._proc_age_sec = lambda pid: 99999.0
+        rc.subprocess.run = lambda *a, **k: killed.append(a[0])
+        os.environ[rc.NO_CLOSE_ENV] = "1"
+        why = rc._free_profile(Path("x"))
+        check("예약 조회는 프로필을 쥔 창을 닫지 않고 그 계정을 건너뛴다", bool(why) and killed == [], (why, killed))
+        os.environ.pop(rc.NO_CLOSE_ENV)
+        rc._lock_holders = lambda prof: [] if killed else [4321]
+        check("사람이 시킨 조회는 예전처럼 남은 창을 닫는다", rc._free_profile(Path("x")) == "" and len(killed) == 1, killed)
+    finally:
+        os.environ.pop(rc.NO_CLOSE_ENV, None)
+        rc._lock_holders, rc._proc_age_sec, rc.subprocess.run = real_rc
 
     # ---- 파일·순환기 연결 ----
     real = (ss.FILE, ss._notify, st.ACCOUNTS_FILE, st.CREDS_DIR, st.NAMESPACE)
@@ -119,7 +146,32 @@ def main():
             check("해지 예약은 끝나는 시각부터 후보에서 빠진다",
                   st.is_retired({"label": "E"}, now=soon + 1) is True and st.is_retired({"label": "E"}, now=soon - 1) is False)
 
-            ss.record("E", ss.classify(FREE, None, 403), share=False)
+            kept = ss.record("E", ss.classify(MAX, None, None, details_status=500), share=False)
+            check("구독 상세 조회가 실패하면 읽어 둔 해지 예약 시각이 그대로 남는다",
+                  kept.get("state") == "ending" and kept.get("ends_at") == soon, kept)
+
+            # 공유 칠판: 모름은 올리지 않고, 더 새 기록이 있으면 덮지 않는다
+            import shared_state
+            posted, real_req = [], shared_state._request
+            board = {"value": json.dumps({"state": "ended", "at": time.time() + 500})}
+            def fake(method, path, *, params="", body=None, headers=None):
+                if method == "GET":
+                    return [board] if "sub%3AB" in params else []
+                posted.append(body[0]["key"]); return []
+            shared_state._request = fake
+            try:
+                ss.record("Z", ss.classify(FREE, None, None), share=True)
+                check("모름은 공유 칠판에 올리지 않는다", posted == [], posted)
+                ss.record("B", ss.classify(MAX, {"status": "active"}), share=True)
+                check("공유 칠판에 더 새 기록이 있으면 덮지 않는다", posted == [], posted)
+                ss.record("A", ss.classify(MAX, {"status": "active"}), share=True)
+                check("확정된 기록은 공유 칠판에 올린다", posted == ["sub:A"], posted)
+            finally:
+                shared_state._request = real_req
+            with ss._locked():
+                data = ss._fresh(); data["labels"].pop("Z", None); data["labels"].pop("B", None); ss._save(data)
+
+            ss.record("E", ss.classify(FREE, None, 403, details_status=404), share=False)
             st.NAMESPACE = "codex"
             check("지피티 계정은 라벨이 같아도 이 기록으로 빼지 않는다", st.is_retired({"label": "E"}) is False)
             st.NAMESPACE = "claude"

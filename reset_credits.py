@@ -143,6 +143,9 @@ def _proc_age_sec(pid: int) -> float | None:
 HOLDER_MIN_AGE = 30 * 60   # 이보다 갓 뜬 창은 다시 로그인·토큰 발급 중일 수 있어 닫지 않는다
 
 
+NO_CLOSE_ENV = "RESET_CREDITS_NO_CLOSE"   # 값이 있으면 프로필을 쥔 창을 닫지 않고 그 계정을 건너뛴다
+
+
 def _free_profile(prof: Path) -> str:
     """원격 조작 번호 없이 떠 있는 그 계정 전용 크롬(토큰 발급·다시 로그인 뒤 남은 창)을 닫는다.
     2026-11-22: 11/21 19:43 에 뜬 A 창이 남아 A 를 32시간 넘게 못 읽었다(새로 띄운 크롬이 그 창에 넘기고 바로 꺼짐).
@@ -153,6 +156,9 @@ def _free_profile(prof: Path) -> str:
     ages = [_proc_age_sec(p) for p in pids]
     if any(a is None or a < HOLDER_MIN_AGE for a in ages):
         return "이 계정 전용 크롬 창이 방금 열려 있어(다시 로그인 중일 수 있음) 다음에 다시 확인합니다"
+    if os.environ.get(NO_CLOSE_ENV):
+        # 사람이 시키지 않은 예약 조회(sub_state.sync)는 떠 있는 창을 닫지 않는다. 사장님이 그 창에서 일하는 중일 수 있다(코덱스 검수 2026-12-19)
+        return "이 계정 전용 크롬 창이 열려 있어 이번 예약 조회는 건너뜁니다"
     for p in pids:   # 먼저 창 닫기 요청, 안 꺼지면 강제로
         subprocess.run(["taskkill", "/PID", str(p), "/T"], capture_output=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     for _ in range(20):
@@ -257,9 +263,10 @@ def _read_sub(pg, org: dict, label: str) -> dict | None:
         r = pg.evaluate("async u=>{const c=new AbortController();const t=setTimeout(()=>c.abort(),15000);try{const r=await fetch(u,{signal:c.signal});let j=null;try{j=await r.json()}catch(e){};return [r.status,j]}catch(e){return [0,null]}finally{clearTimeout(t)}}",
                         f"/api/organizations/{org['uuid']}/subscription_details")
         details = r[1] if r[0] == 200 and isinstance(r[1], dict) else None
-        rec = sub_state.classify(org, details, details_status=r[0])
-        if rec["state"] == "unknown" and r[0] in (200, 404):   # 플랜도 구독도 안 보일 때만 토큰으로 불러 본다
-            rec = sub_state.classify(org, details, sub_state.probe(label), details_status=r[0])
+        code = 0 if (r[0] == 200 and details is None) else r[0]   # 200 인데 본문이 객체가 아니면 읽힌 것으로 치지 않는다
+        rec = sub_state.classify(org, details, details_status=code)
+        if sub_state.wants_probe(org, details, code):   # 플랜도 구독도 안 보일 때만 토큰으로 불러 본다
+            rec = sub_state.classify(org, details, sub_state.probe(label), details_status=code)
         return rec
     except Exception as exc:
         print(f"[reset_credits] {label}: 구독 상태를 못 읽음({type(exc).__name__})")
