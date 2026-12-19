@@ -147,6 +147,9 @@ def main():
     src = (Path(__file__).parent / "reset_credits.py").read_text(encoding="utf-8")
     check("계정·조직 조회에는 시한이 붙어 있다(멈춘 응답이 조회 잠금을 쥐고 있지 않게)",
           "fetch('/api/account')" not in src and "fetch('/api/organizations')" not in src and src.count("fetch('/api/organizations',{signal:c.signal})") == 2)
+    check("로그인 계정 확인을 못 했으면 계정 불일치로 치지 않는다(지난 기록 유지)",
+          rc0._is_mismatch("로그인된 계정을 확인하지 못했습니다(응답 0)") is False
+          and rc0._is_mismatch("이 계정 전용 크롬에 다른 계정(x)이 로그인돼 있습니다") is True)
     check("초기화권 쓰기도 유료 조직으로 보낸다", rc0._org(_Pg()) == "paid-org", rc0._org(_Pg()))
     real_lock = rc0.LOCK
     with tempfile.TemporaryDirectory() as t1:

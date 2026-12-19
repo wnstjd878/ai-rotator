@@ -200,6 +200,12 @@ def _wrong_account(pg, label: str) -> str:
     return ""
 
 
+def _is_mismatch(why: str) -> bool:
+    """다른 계정이 로그인돼 있다고 확인된 경우만 True. 확인 자체를 못 한 경우(시한 초과 등)는 False 라서
+    지난 정상 기록이 남는다(코덱스 검수 2026-12-19). 어느 쪽이든 ok 가 False 라 초기화권은 쓰지 않는다."""
+    return "다른 계정" in (why or "")
+
+
 def _kill_tree(proc) -> None:
     try:
         subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True, timeout=15,
@@ -309,7 +315,7 @@ def _read_one(pg, label: str) -> dict:
         return {"ok": False, "why": "이 계정 전용 크롬의 claude.ai 로그인이 풀렸습니다"}
     bad = _wrong_account(pg, label)
     if bad:
-        return {"ok": False, "why": bad, "wrongAccount": True}
+        return {"ok": False, "why": bad, "wrongAccount": _is_mismatch(bad)}
     orgs = pg.evaluate("async()=>{const c=new AbortController();const t=setTimeout(()=>c.abort(),20000);try{const r=await fetch('/api/organizations',{signal:c.signal});return [r.status, r.status===200? await r.json(): null]}catch(e){return [0,null]}finally{clearTimeout(t)}}")
     if orgs[0] != 200 or not isinstance(orgs[1], list):
         return {"ok": False, "why": f"claude.ai 조직 조회 실패(응답 {orgs[0]})"}
@@ -376,7 +382,7 @@ def _claim_one(pg, label: str, grant_id: str) -> dict:
         return {"ok": False, "why": pre.get("why") or "읽기 실패", "wrongAccount": bool(pre.get("wrongAccount"))}
     bad = _wrong_account(pg, label)   # 쓰기 직전 한 번 더
     if bad:
-        return {"ok": False, "why": bad, "wrongAccount": True}
+        return {"ok": False, "why": bad, "wrongAccount": _is_mismatch(bad)}
     stop = claim_blocker(pre, grant_id)
     if stop:
         return {"ok": False, "why": "쓰지 않았습니다. " + stop, "blocked": True}
