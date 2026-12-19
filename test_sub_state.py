@@ -144,6 +144,9 @@ def main():
     two = [dict(MAX, uuid="team-org"), dict(MAX, uuid="mine-org")]
     check("초기화권을 쓴 조직이 있으면 다시 읽을 때 그 조직을 고른다(목록 순서가 바뀌어도)",
           rc0._pick_org(two, "mine-org")["uuid"] == "mine-org" and rc0._pick_org(list(reversed(two)), "mine-org")["uuid"] == "mine-org")
+    src = (Path(__file__).parent / "reset_credits.py").read_text(encoding="utf-8")
+    check("계정·조직 조회에는 시한이 붙어 있다(멈춘 응답이 조회 잠금을 쥐고 있지 않게)",
+          "fetch('/api/account')" not in src and "fetch('/api/organizations')" not in src and src.count("fetch('/api/organizations',{signal:c.signal})") == 2)
     check("초기화권 쓰기도 유료 조직으로 보낸다", rc0._org(_Pg()) == "paid-org", rc0._org(_Pg()))
     real_lock = rc0.LOCK
     with tempfile.TemporaryDirectory() as t1:

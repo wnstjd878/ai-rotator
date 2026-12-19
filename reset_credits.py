@@ -184,7 +184,7 @@ def _expected_email(label: str) -> str:
     return ""
 
 
-WHO_JS = "async()=>{const r=await fetch('/api/account');if(r.status!==200)return [r.status,''];const j=await r.json();return [200,String(j.email_address||j.email||'')]}"
+WHO_JS = "async()=>{const c=new AbortController();const t=setTimeout(()=>c.abort(),20000);try{const r=await fetch('/api/account',{signal:c.signal});if(r.status!==200)return [r.status,''];const j=await r.json();return [200,String(j.email_address||j.email||'')]}catch(e){return [0,'']}finally{clearTimeout(t)}}"
 
 
 def _wrong_account(pg, label: str) -> str:
@@ -310,7 +310,7 @@ def _read_one(pg, label: str) -> dict:
     bad = _wrong_account(pg, label)
     if bad:
         return {"ok": False, "why": bad, "wrongAccount": True}
-    orgs = pg.evaluate("async()=>{const r=await fetch('/api/organizations');return [r.status, r.status===200? await r.json(): null]}")
+    orgs = pg.evaluate("async()=>{const c=new AbortController();const t=setTimeout(()=>c.abort(),20000);try{const r=await fetch('/api/organizations',{signal:c.signal});return [r.status, r.status===200? await r.json(): null]}catch(e){return [0,null]}finally{clearTimeout(t)}}")
     if orgs[0] != 200 or not isinstance(orgs[1], list):
         return {"ok": False, "why": f"claude.ai 조직 조회 실패(응답 {orgs[0]})"}
     chat = [o for o in orgs[1] if "chat" in (o.get("capabilities") or [])]
@@ -359,7 +359,7 @@ CLAIM_JS = """async([org,body])=>{const r=await fetch('/api/organizations/'+org+
 
 
 def _org(pg):
-    orgs = pg.evaluate("async()=>{const r=await fetch('/api/organizations');return [r.status, r.status===200? await r.json(): null]}")
+    orgs = pg.evaluate("async()=>{const c=new AbortController();const t=setTimeout(()=>c.abort(),20000);try{const r=await fetch('/api/organizations',{signal:c.signal});return [r.status, r.status===200? await r.json(): null]}catch(e){return [0,null]}finally{clearTimeout(t)}}")
     if orgs[0] != 200 or not isinstance(orgs[1], list):
         return None
     chat = [o for o in orgs[1] if "chat" in (o.get("capabilities") or [])]
