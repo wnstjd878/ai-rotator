@@ -93,7 +93,9 @@ def classify(org: dict | None, details: dict | None, probe_status: int | None = 
     # 토큰 호출 거절(401·403)은 근거로 쓰지 않는다. 토큰이 만료됐거나 그 모델 권한이 없어도 같은 응답이 온다(코덱스 검수 2026-12-19).
     # 반대로 토큰 호출이 되면(200) 계정이 살아 있는 것이므로 끝남으로 보지 않는다.
     # 상태 이름은 끝났다는 뜻이 분명한 것만 인정한다. 처음 보는 이름은 모름으로 둔다(새 상태값이 생겨도 멀쩡한 계정을 빼지 않게)
-    said_ended = (read and status in ENDED_STATUS) or details_status == 404
+    # '구독 없음(404)'은 조회 주소가 없어져도 같은 답이 오므로 토큰 거절(401·403)이 겹칠 때만 끝남으로 친다.
+    # 이 판정 단계에서 걸러 두므로 ended_labels 는 확인된 끝남을 그대로 뺀다(전부 끝나도 되살리지 않는다)
+    said_ended = (read and status in ENDED_STATUS) or (details_status == 404 and probe_status in (401, 403))
     suspect = False
     if read and (paid or live):
         state = "ending" if ends_at else "active"
@@ -255,17 +257,13 @@ def _known() -> list[str]:
 def ended_labels(now: float | None = None, data: dict | None = None, known: list[str] | None = None) -> list[str]:
     """구독이 끝나 순환에서 뺄 라벨.
 
-    안전장치: 등록된 계정(known, 기본 accounts.json)이 둘 이상인데 전부 끝났다고 나오면 claude.ai 응답 꼴이 바뀐 것으로
-    보고 아무도 빼지 않는다. 범위는 기록이 있는 계정이 아니라 등록된 전체다. 기록 없는 계정이 섞여 있을 때
-    끝난 계정이 후보에 남지 않게 한다(코덱스 검수 2026-12-19). 계정 목록을 못 읽으면 기록이 있는 계정으로 본다.
+    확인된 끝남은 그대로 뺀다. 예전에는 '전부 끝났다고 나오면 아무도 빼지 않는' 안전장치를 여기 두었는데, 마지막 계정이
+    끝나는 순간 먼저 끝난 계정까지 되살아났다(코덱스 검수 2026-12-19). 잘못 읽을 위험은 판정(classify)에서 거른다:
+    끝났다는 뜻이 분명한 상태 이름, 또는 구독 없음(404)과 토큰 거절이 겹칠 때만 끝남이다. known 은 예전 호출과 맞추려고 남겼다.
     """
     now = time.time() if now is None else now
     labels = (data if data is not None else load()).get("labels") or {}
-    out = [k for k, v in labels.items() if _gone(v, now) and _same_account(k, v)]
-    scope = set(known if known is not None else _known()) or set(labels)
-    if len(scope) >= 2 and scope <= set(out):
-        return []
-    return out
+    return [k for k, v in labels.items() if _gone(v, now) and _same_account(k, v)]
 
 
 def alive(label: str, now: float | None = None) -> bool:

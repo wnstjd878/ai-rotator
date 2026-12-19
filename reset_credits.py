@@ -316,7 +316,10 @@ def _read_one(pg, label: str) -> dict:
     chat = [o for o in orgs[1] if "chat" in (o.get("capabilities") or [])]
     if not chat:
         return {"ok": False, "why": "구독 조직을 못 찾았습니다"}
-    org = _pick_org(chat, CLAIMED_ORG.get(label))
+    want = CLAIMED_ORG.get(label)
+    if want and not any(str(o.get("uuid") or "") == want for o in chat):
+        return {"ok": False, "why": "초기화권을 쓴 조직을 다시 찾지 못해 막힘을 그대로 둡니다"}
+    org = _pick_org(chat, want)
     sub = _read_sub(pg, org, label)   # 구독이 살아 있는지(순환에서 빼고 넣는 근거, sub_state.py)
     if isinstance(sub, dict):   # 읽자마자 적는다. 뒤의 사용량 조회가 실패하거나 멈춰도 구독 상태는 남는다(코덱스 검수 2026-12-19)
         try:
@@ -620,6 +623,13 @@ def _release_lock(keep_marker: bool = False) -> None:
         fh.close()
 
 
+def _drop_claim_wait() -> None:
+    try:
+        CLAIM_WAIT.unlink()
+    except OSError:
+        pass
+
+
 def _claim_waiting() -> bool:
     """초기화권을 쓴 실행이 지금 기다리는 중인가(표시가 5분 안에 찍힌 것만 믿는다)."""
     try:
@@ -630,34 +640,36 @@ def _claim_waiting() -> bool:
 
 def main(argv: list[str]) -> int:
     claimed = None   # 이번에 초기화권을 실제로 쓴 계정. 다시 읽은 사용량으로 순환기 막힘을 푼다
+    held = False
     if argv[:1] == ["--claim"]:
         if len(argv) != 3 or argv[1] not in labels():
             print(json.dumps({"ok": False, "why": "사용: --claim <라벨> <초기화권 번호>"}, ensure_ascii=False)); return 2
-        r = with_page(argv[1], lambda pg: _claim_one(pg, argv[1], argv[2]))
-        print("CLAIM " + json.dumps(r, ensure_ascii=False), flush=True)
-        claimed = argv[1] if isinstance(r, dict) and r.get("ok") else None
-        argv = [argv[1]]   # 그 계정만 다시 읽어 파일에 반영
-    try:
-        # 초기화권을 방금 썼으면 다른 실행이 끝나기를 기다렸다가 다시 읽는다. 바로 끝내면 순환기 막힘을 못 푼다.
-        # 기다려도 안 끝나면 끼어들지 않고 끝낸다. 두 실행이 같은 임시 파일에 쓰고, 먼저 끝난 쪽이 남의 대기 파일을
-        # 지우기 때문이다(코덱스 검수 2026-12-17). 그때 남은 막힘은 창 지키기의 30분 다시 읽기(_tend_sweep)가 푼다
+        # 크롬을 열기 전에 조회 잠금부터 잡는다. 예약 조회가 같은 크롬을 쓰다 닫으면 쓰는 도중에 끊긴다(코덱스 검수 2026-12-19).
+        # 기다리는 동안 표시를 남겨 도는 읽기가 남은 계정을 미루게 한다. 끝내 못 잡으면 초기화권을 쓰지 않는다
         waited = 0
-        while claimed and waited < CLAIM_LOCK_WAIT and LOCK.exists() and time.time() - LOCK.stat().st_mtime < 900:
-            if not waited:   # 도는 중인 읽기가 이 표시를 보고 남은 계정을 미룬다(계정 다섯을 다 읽으면 기다림 상한을 넘길 수 있다)
+        while not _take_lock():
+            if waited >= CLAIM_LOCK_WAIT:
+                _drop_claim_wait()
+                print("CLAIM " + json.dumps({"ok": False, "busy": True, "why": "다른 조회가 도는 중이라 초기화권을 쓰지 않았습니다. 잠시 뒤 다시 눌러 주세요"}, ensure_ascii=False), flush=True)
+                return 0
+            if not waited:
                 try:
                     CLAIM_WAIT.write_text(str(os.getpid()), encoding="utf-8")
                 except OSError:
                     pass
             time.sleep(CLAIM_LOCK_STEP); waited += CLAIM_LOCK_STEP
-        if claimed:
-            try:
-                CLAIM_WAIT.unlink()
-            except OSError:
-                pass
-    except Exception:
-        pass
-    if not _take_lock():   # 못 잡았으면 읽지 않는다(잡은 실행만 아래 finally 에서 지운다)
-        print("[reset_credits] 이미 도는 중" + (" (초기화권은 썼고, 순환기 막힘은 30분 안에 주기 작업이 풉니다)" if claimed else "")); return 0
+        _drop_claim_wait()
+        held = True
+        try:
+            r = with_page(argv[1], lambda pg: _claim_one(pg, argv[1], argv[2]))
+        except Exception:
+            _release_lock()
+            raise
+        print("CLAIM " + json.dumps(r, ensure_ascii=False), flush=True)
+        claimed = argv[1] if isinstance(r, dict) and r.get("ok") else None
+        argv = [argv[1]]   # 그 계정만 다시 읽어 파일에 반영
+    if not held and not _take_lock():   # 못 잡았으면 읽지 않는다(잡은 실행만 아래 finally 에서 지운다)
+        print("[reset_credits] 이미 도는 중"); return 0
     try:
         try:
             data = json.loads(OUT.read_text(encoding="utf-8"))

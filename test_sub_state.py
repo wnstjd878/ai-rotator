@@ -85,8 +85,11 @@ def main():
     check("해지 예약은 끝나는 시각 전에는 빼지 않는다", ss.ended_labels(NOW, data, known=["A", "E"]) == [])
     check("해지 예약은 끝나는 시각부터 뺀다", ss.ended_labels(NOW + 100, data, known=["A", "E"]) == ["E"])
     data = {"labels": {x: {"state": "ended", "at": NOW} for x in "ABC"}}
-    check("등록된 계정이 전부 끝났다고 나오면 응답 꼴이 바뀐 것으로 보고 아무도 빼지 않는다",
-          ss.ended_labels(NOW, data, known=["A", "B", "C"]) == [])
+    check("확인된 끝남은 등록 계정이 전부여도 그대로 뺀다(마지막 계정이 끝나도 먼저 끝난 계정을 되살리지 않음)",
+          ss.ended_labels(NOW, data, known=["A", "B", "C"]) == ["A", "B", "C"])
+    check("구독 없음(404)이어도 토큰 호출이 안 되면(조회 실패) 끝남으로 보지 않는다",
+          ss.classify(FREE, None, None, now=NOW, details_status=404)["state"] == "unknown"
+          and ss.classify(FREE, None, 0, now=NOW, details_status=404)["state"] == "unknown")
     two = {"labels": {x: {"state": "ended", "at": NOW} for x in "AB"}}
     check("기록 없는 계정이 섞여 있으면 끝난 계정은 그대로 뺀다",
           ss.ended_labels(NOW, two, known=["A", "B", "C"]) == ["A", "B"], ss.ended_labels(NOW, two, known=["A", "B", "C"]))
@@ -174,6 +177,21 @@ def main():
         _os.utime(rc0.LOCK, (time.time() - 1000, time.time() - 1000))
         check("15분 넘게 묵은 대기 파일은 덮어쓰고 잡는다", rc0._take_lock() is True)
         rc0._release_lock()
+    import contextlib as _cl, io as _io
+    with tempfile.TemporaryDirectory() as t2:
+        keep = (rc0.LOCK, rc0.CLAIM_WAIT, rc0.with_page, rc0.labels, rc0.CLAIM_LOCK_WAIT, rc0.CLAIM_LOCK_STEP)
+        rc0.LOCK = Path(t2) / "reset_credits.lock"; rc0.CLAIM_WAIT = Path(t2) / "cw"
+        rc0.labels = lambda: ["A"]; rc0.CLAIM_LOCK_WAIT = 0.3; rc0.CLAIM_LOCK_STEP = 0.1
+        opened = []
+        rc0.with_page = lambda label, fn: opened.append(label) or {"ok": True}
+        rc0.LOCK.write_text("999999", encoding="utf-8")   # 다른 조회가 도는 중
+        try:
+            with _cl.redirect_stdout(_io.StringIO()) as buf:
+                rcode = rc0.main(["--claim", "A", "g1"])
+        finally:
+            (rc0.LOCK, rc0.CLAIM_WAIT, rc0.with_page, rc0.labels, rc0.CLAIM_LOCK_WAIT, rc0.CLAIM_LOCK_STEP) = keep
+        check("초기화권은 조회 잠금을 못 잡으면 크롬을 열지 않고 쓰지 않는다",
+              rcode == 0 and opened == [] and '"busy": true' in buf.getvalue(), (rcode, opened, buf.getvalue()[:120]))
     rc0.LOCK = real_lock
     real_wait = rc0.CLAIM_WAIT
     with tempfile.TemporaryDirectory() as t0:
