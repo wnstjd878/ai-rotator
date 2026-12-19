@@ -64,8 +64,9 @@ def main():
           ss.classify(FREE, None, 403, now=NOW, details_status=500)["state"] == "unknown")
     check("구독 상세 조회가 끊겼으면(0) 토큰이 거절돼도 끝남으로 보지 않는다",
           ss.classify(FREE, None, 401, now=NOW, details_status=0)["state"] == "unknown")
-    check("구독이 없다는 응답(404)이면 토큰 거절과 합쳐 끝남",
-          ss.classify(FREE, None, 401, now=NOW, details_status=404)["state"] == "ended")
+    r404 = ss.classify(FREE, None, 401, now=NOW, details_status=404)
+    check("구독이 없다는 응답(404)과 토큰 거절이 겹쳐도 끝남으로 확정하지 않고 확인만 부탁한다",
+          r404["state"] == "unknown" and r404["suspect"] is True, r404)
 
     # 창을 켜는 두 스크립트는 종료 코드 4 를 받으면 claude 를 켜기 전에 멈춘다
     here = Path(__file__).parent
@@ -317,7 +318,7 @@ def main():
                 st.STATE_FILE, st.LOCK_FILE = tmp / "state.json", tmp / "state.lock"
                 claude_pool._pick_account = lambda s_, exclude=None, bucket=None, strict=False: "A"
                 claude_pool._switch = lambda nxt, leaving=None: True
-                ss.record("E", ss.classify(FREE, None, 403, details_status=404), share=False)
+                ss.record("E", ss.classify(FREE, {"status": "canceled"}, 403, details_status=200), share=False)
                 state = st.load_state(); state["current"] = "E"; st.save_state(state)
                 import contextlib, io
                 with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
@@ -414,7 +415,7 @@ def main():
             finally:
                 claude_pool._pick_account, claude_pool._switch, st.STATE_FILE, st.LOCK_FILE = real_cp
 
-            ss.record("E", ss.classify(FREE, None, 403, details_status=404), share=False)
+            ss.record("E", ss.classify(FREE, {"status": "canceled"}, 403, details_status=200), share=False)
             st.NAMESPACE = "codex"
             check("지피티 계정은 라벨이 같아도 이 기록으로 빼지 않는다", st.is_retired({"label": "E"}) is False)
             st.NAMESPACE = "claude"
@@ -458,7 +459,7 @@ def main():
             # 라벨을 다른 계정에 다시 배정하면 옛 계정의 기록은 듣지 않는다
             st.ACCOUNTS_FILE.write_text(json.dumps([{"label": "A", "email": "a@x.com"}, {"label": "B", "email": "b@x.com"}, {"label": "E", "email": "old@x.com"}]), encoding="utf-8")
             later = time.time() + 100   # 앞의 공유 기록 시험이 E 에 앞날 시각을 넣어 두었다. 그보다 새 관측으로 적는다
-            ss.record("E", ss.classify(FREE, None, 403, details_status=404, now=later), share=False)
+            ss.record("E", ss.classify(FREE, {"status": "canceled"}, 403, details_status=200, now=later), share=False)
             check("메일이 적힌 계정도 구독이 끝나면 뺀다", st.retired_labels() == ["E"], st.retired_labels())
             st.ACCOUNTS_FILE.write_text(json.dumps([{"label": "A", "email": "a@x.com"}, {"label": "B", "email": "b@x.com"}, {"label": "E", "email": "new@x.com"}]), encoding="utf-8")
             check("라벨을 다른 계정에 배정하면 옛 계정의 끝남 기록으로 빼지 않는다", st.retired_labels() == [], st.retired_labels())
@@ -467,7 +468,7 @@ def main():
             ss.record("E", ss.classify(MAX, {"status": "active"}), share=False)   # 옛 계정 기록보다 이른 시각이어도 받는다
             check("새 계정으로 읽은 기록이 옛 기록을 대신한다", ss.load()["labels"]["E"]["state"] == "active" and ss.alive("E"))
             before_e = dict(ss.load()["labels"]["E"])
-            ss.record("E", ss.classify(FREE, None, 403, details_status=404, now=time.time() + 5000), share=False, who="someone-else")
+            ss.record("E", ss.classify(FREE, {"status": "canceled"}, 403, details_status=200, now=time.time() + 5000), share=False, who="someone-else")
             check("조회하는 사이 라벨의 계정이 바뀌었으면 그 결과를 적지 않는다", ss.load()["labels"]["E"] == before_e)
             nowho = {"key": "sub:A", "value": json.dumps({"state": "ended", "at": time.time() + 999})}
             check("계정 지문이 없는 공유 기록은 메일이 적힌 계정에 쓰지 않는다", ss.merge_shared([nowho]) == [] and "A" not in st.retired_labels())

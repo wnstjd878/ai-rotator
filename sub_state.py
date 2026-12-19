@@ -8,7 +8,7 @@
 판정(classify):
       active  유료 플랜이 붙어 있거나 구독 상태가 살아 있음
       ending  해지를 눌러 둠(plan_ending_at 있음). 그 시각까지는 쓰고, 지나면 뺀다
-      ended   claude.ai 에 유료 플랜이 없고 + 구독 상세가 살아 있지 않은 상태 이름을 주거나 구독이 없다고(404) 답함.
+      ended   claude.ai 에 유료 플랜이 없고 + 구독 상세가 끝났다는 뜻이 분명한 상태 이름(ENDED_STATUS)을 줌. 404 는 근거로 쓰지 않는다.
               그 계정 토큰 호출이 되면(200) 끝남으로 보지 않는다. 토큰 거절은 근거로 쓰지 않는다(만료·권한 부족도 같은 응답)
               플랜도 안 보이고 토큰도 거절되는데 계정 화면이 끝났다고 말해 주지 않으면 빼지 않고 하루 한 번 AI 오피스로 알린다
       unknown 그 밖(구독 상세를 못 읽음, 신호가 엇갈림). 빼지 않고, 지난 기록도 덮지 않고, 공유 칠판에도 올리지 않는다
@@ -95,7 +95,9 @@ def classify(org: dict | None, details: dict | None, probe_status: int | None = 
     # 상태 이름은 끝났다는 뜻이 분명한 것만 인정한다. 처음 보는 이름은 모름으로 둔다(새 상태값이 생겨도 멀쩡한 계정을 빼지 않게)
     # '구독 없음(404)'은 조회 주소가 없어져도 같은 답이 오므로 토큰 거절(401·403)이 겹칠 때만 끝남으로 친다.
     # 이 판정 단계에서 걸러 두므로 ended_labels 는 확인된 끝남을 그대로 뺀다(전부 끝나도 되살리지 않는다)
-    said_ended = (read and status in ENDED_STATUS) or (details_status == 404 and probe_status in (401, 403))
+    # '구독 없음(404)'은 근거로 쓰지 않는다. 조회 주소가 바뀌어도 같은 답이 오고, 토큰 거절은 만료·권한 부족으로도 온다
+    # (코덱스 검수 2026-12-19). 그 경우는 아래 suspect 로 빼지 않고 사람에게 확인을 부탁한다
+    said_ended = read and status in ENDED_STATUS
     suspect = False
     if read and (paid or live):
         state = "ending" if ends_at else "active"
